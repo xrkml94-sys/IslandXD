@@ -1,5 +1,4 @@
 package com.islandx
- // Change to your actual package name
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,11 +8,9 @@ import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
 import android.view.Gravity
-import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.os.Build.VERSION_CODES
 
 class IslandService : android.app.Service() {
@@ -26,13 +23,21 @@ class IslandService : android.app.Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        createIslandView()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // ถ้า Accessibility ทำงานอยู่ ให้หยุดตัวเองทันที ป้องกันซ้อนกัน
+        if (IslandAccessibilityService.connected) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         createNotificationChannel()
-        val notification = buildNotification()
-        startForeground(NOTIFICATION_ID, notification)
+        startForeground(NOTIFICATION_ID, buildNotification())
+
+        if (islandView == null) {
+            createIslandView()
+        }
         return START_STICKY
     }
 
@@ -51,29 +56,20 @@ class IslandService : android.app.Service() {
     }
 
     private fun buildNotification(): Notification {
-        val intent = Intent(this, MainActivity::class.java)
-        val pendingIntent = if (Build.VERSION.SDK_INT >= VERSION_CODES.M) {
-            android.app.PendingIntent.getActivity(
-                this,
-                0,
-                intent,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            android.app.PendingIntent.getActivity(
-                this,
-                0,
-                intent,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT
-            )
-        }
+        val pendingIntent = android.app.PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= VERSION_CODES.M) 
+                    android.app.PendingIntent.FLAG_IMMUTABLE else 0
+        )
 
         return if (Build.VERSION.SDK_INT >= VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("IslandXD")
                 .setContentText("Dynamic Island is active")
-                .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentIntent(pendingIntent)
                 .setPriority(Notification.PRIORITY_LOW)
                 .setOngoing(true)
@@ -83,7 +79,7 @@ class IslandService : android.app.Service() {
             Notification.Builder(this)
                 .setContentTitle("IslandXD")
                 .setContentText("Dynamic Island is active")
-                .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentIntent(pendingIntent)
                 .setPriority(Notification.PRIORITY_LOW)
                 .setOngoing(true)
@@ -92,42 +88,63 @@ class IslandService : android.app.Service() {
     }
 
     private fun createIslandView() {
-        val layoutInflater = getSystemService(Context.LAYOUT_INFLATER_SERVICE) as LayoutInflater
-        
-        islandView = View.inflate(this, R.layout.island_layout, null)
-        
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        )
-        
-        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        params.y = 8
-
-        islandView?.setOnClickListener {
-            val intent = Intent(this, MainActivity::class.java)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            startActivity(intent)
-        }
-
         try {
+            // สร้าง View แบบเรียบง่าย ไม่ต้องอาศัยไฟล์ layout ภายนอก
+            islandView = FrameLayout(this).apply {
+                setBackgroundColor(0xFF000000.toInt())
+                layoutParams = FrameLayout.LayoutParams(120.dpToPx(), 30.dpToPx())
+            }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = 8
+            }
+
+            // กดแล้วเปิดแอปอย่างปลอดภัย
+            islandView?.setOnClickListener {
+                try {
+                    val intent = Intent(this, MainActivity::class.java)
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+
             windowManager?.addView(islandView, params)
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        islandView?.let { windowManager?.removeView(it) }
-        stopForeground(STOP_FOREGROUND_REMOVE)
+    private fun Int.dpToPx(): Int {
+        val density = resources.displayMetrics.density
+        return (this * density).toInt()
     }
 
-    override fun onBind(intent: android.content.Intent): android.os.IBinder? {
-        return null
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            islandView?.let { 
+                if (it.parent != null) windowManager?.removeView(it)
+            }
+            islandView = null
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION") stopForeground(true)
+        }
     }
+
+    override fun onBind(intent: android.content.Intent): android.os.IBinder? = null
 }
