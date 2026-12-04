@@ -46,6 +46,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import androidx.compose.animation.animateContentSize
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 private enum class Mode { Idle, Peek, Open }
 private data class Slot(val act: Act, val icon: ImageVector, val text: String, val tint: Color? = null)
@@ -83,7 +96,8 @@ private fun wmo(c: Int) = when (c) {
 
 /** bounce 0..1 -> spring damping ratio */
 fun damping(b: Float): Float = (1f - b.coerceIn(0f, 1f) * 0.9f).coerceIn(0.1f, 1f)
-private fun <T> curve(b: Float, snap: Float) = spring<T>(damping(b), (snap * Prefs.animSpeed).coerceAtLeast(60f))
+private fun curveF(b: Float, snap: Float): SpringSpec<Float> =
+    spring(damping(b), (snap * Prefs.animSpeed).coerceAtLeast(60f), 0.05f)
 
 private fun islandTypography(): Typography {
     val f = when (Prefs.font) { 1 -> FontFamily.Serif; 2 -> FontFamily.Monospace; 3 -> FontFamily.Cursive; else -> FontFamily.Default }
@@ -132,6 +146,46 @@ fun IslandUI() {
     MaterialTheme(colorScheme = darkColorScheme(), typography = islandTypography()) { IslandContent() }
 }
 
+/** Target size of the island for a mode. Content is always laid out at THIS size (never squeezed mid-animation). */
+private fun sizeFor(m: Mode, le: IslandEvent?, hasList: Boolean, lines: Int): Pair<Dp, Dp> = when (m) {
+    Mode.Open -> Prefs.expW.dp to Prefs.expH.dp
+    Mode.Peek -> when {
+        le is IslandEvent.Call -> 340.dp to 116.dp
+        le is IslandEvent.Notif && le.picture != null -> 320.dp to 210.dp
+        le is IslandEvent.Notif -> 300.dp to (60 + (lines - 1) * 15).dp
+        else -> 300.dp to 60.dp
+    }
+    Mode.Idle -> (if (hasList) Prefs.width + 40 else Prefs.width).dp to Prefs.height.dp
+}
+
+/** Tap / press / drag handling shared by the main island and the split bubble. */
+@Composable
+private fun Modifier.islandTouch(
+    onPress: (Boolean) -> Unit, onTap: () -> Unit, onDown: () -> Unit, onUp: () -> Unit, onSwipeSide: () -> Unit
+): Modifier {
+    val tap by rememberUpdatedState(onTap)
+    val down by rememberUpdatedState(onDown)
+    val up by rememberUpdatedState(onUp)
+    val side by rememberUpdatedState(onSwipeSide)
+    val press by rememberUpdatedState(onPress)
+    return this
+        .pointerInput(Unit) {
+            detectTapGestures(onPress = { press(true); tryAwaitRelease(); press(false) }, onTap = { tap() })
+        }
+        .pointerInput(Unit) {
+            var acc = 0f
+            var fired = false
+            detectVerticalDragGestures(onDragStart = { acc = 0f; fired = false }) { _, d ->
+                acc += d
+                if (!fired && abs(acc) > 24f) { fired = true; if (acc > 0) down() else up() }
+            }
+        }
+        .pointerInput(Unit) {
+            var acc = 0f
+            detectHorizontalDragGestures(onDragStart = { acc = 0f }, onDragEnd = { if (abs(acc) > 40f) side() }) { _, d -> acc += d }
+        }
+}
+
 @Composable
 private fun IslandContent() {
     val ctx = LocalContext.current
@@ -141,6 +195,8 @@ private fun IslandContent() {
     var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var swap by remember { mutableIntStateOf(0) }
     var pressed by remember { mutableStateOf(false) }
+    var pressedB by remember { mutableStateOf(false) }
+    var startPage by remember { mutableIntStateOf(0) }
     val last = remember { arrayOfNulls<IslandEvent>(1) }   // keeps the content on screen while the peek fades out
     if (ev != null) last[0] = ev
 
@@ -186,104 +242,159 @@ private fun IslandContent() {
     val hidden = !Prefs.alwaysPill && mode == Mode.Idle && list.isEmpty()
     val lines = Prefs.maxLines.toInt().coerceIn(1, 6)
 
-    val tw: Dp = if (hidden) 0.dp else when (mode) {
-        Mode.Open -> Prefs.expW.dp
-        Mode.Peek -> when {
-            le is IslandEvent.Call -> 340.dp
-            le is IslandEvent.Notif && le.picture != null -> 320.dp
-            else -> 300.dp
-        }
-        Mode.Idle -> if (list.isNotEmpty()) (Prefs.width + 40).dp else Prefs.width.dp
-    }
-    val th: Dp = if (hidden) 0.dp else when (mode) {
-        Mode.Open -> Prefs.expH.dp
-        Mode.Peek -> when {
-            le is IslandEvent.Call -> 116.dp
-            le is IslandEvent.Notif && le.picture != null -> 210.dp
-            le is IslandEvent.Notif -> (60 + (lines - 1) * 15).dp
-            else -> 60.dp
-        }
-        Mode.Idle -> Prefs.height.dp
-    }
+    // ---- split: 2 activities -> main pill + detached bubble (like iOS). Merges back for peek / expanded.
+    val splitOn = Prefs.split && mode == Mode.Idle && list.size >= 2 && !hidden
+    val secKeep = remember { arrayOfNulls<Slot>(1) }
+    if (splitOn) secKeep[0] = list[1]
+    val sec = if (splitOn) list[1] else secKeep[0]
+
+    val (tw, th) = if (hidden) 0.dp to 0.dp else sizeFor(mode, le, list.isNotEmpty(), lines)
 
     val spec = when {
-        mode == Mode.Peek || hidden -> curve<Dp>(Prefs.apBounce, Prefs.apSnap)
-        mode == Mode.Idle && list.size > 1 -> curve<Dp>(Prefs.spBounce, Prefs.spSnap)
-        else -> curve<Dp>(Prefs.exBounce, Prefs.exSnap)
+        mode == Mode.Peek || hidden -> curveF(Prefs.apBounce, Prefs.apSnap)
+        mode == Mode.Idle && list.size > 1 -> curveF(Prefs.spBounce, Prefs.spSnap)
+        else -> curveF(Prefs.exBounce, Prefs.exSnap)
     }
-    val w by animateDpAsState(tw, spec, label = "w")
-    val h by animateDpAsState(th, spec, label = "h")
-    val r by animateDpAsState(if (mode == Mode.Idle) Prefs.corner.dp else 32.dp, spec, label = "r")
-    val glow by animateFloatAsState(if (Prefs.glow && mode != Mode.Idle && Prefs.design != 0) 14f else 0f, label = "g")
-    val vis by animateFloatAsState(if (hidden) 0f else 1f, label = "v")
-    val pressX by animateFloatAsState(if (pressed && Prefs.liquid) 1.05f else 1f, spring(0.45f, 500f), label = "px")
-    val pressY by animateFloatAsState(if (pressed && Prefs.liquid) 0.93f else 1f, spring(0.45f, 500f), label = "py")
+    // NOTE: these are State<Float> and are only READ inside layout / graphicsLayer / draw lambdas below,
+    // so an animation frame re-lays-out and re-draws but never re-composes -> far less work per frame.
+    val wS = animateFloatAsState(tw.value, spec, label = "w")
+    val hS = animateFloatAsState(th.value, spec, label = "h")
+    val rS = animateFloatAsState(if (mode == Mode.Idle) Prefs.corner else 32f, spec, label = "r")
+    val glowS = animateFloatAsState(if (Prefs.glow && mode != Mode.Idle && Prefs.design != 0) 14f else 0f, label = "g")
+    val visS = animateFloatAsState(if (hidden) 0f else 1f, tween(180), label = "v")
+    val splitS = animateFloatAsState(
+        if (splitOn) 1f else 0f,
+        spring(0.62f, (Prefs.spSnap * Prefs.animSpeed).coerceAtLeast(60f), 0.002f), label = "split")
+    val pressX = animateFloatAsState(if (pressed && Prefs.liquid) 1.05f else 1f, spring(0.45f, 500f), label = "px")
+    val pressY = animateFloatAsState(if (pressed && Prefs.liquid) 0.93f else 1f, spring(0.45f, 500f), label = "py")
+    val pressBX = animateFloatAsState(if (pressedB && Prefs.liquid) 1.1f else 1f, spring(0.45f, 500f), label = "pbx")
+    val pressBY = animateFloatAsState(if (pressedB && Prefs.liquid) 0.9f else 1f, spring(0.45f, 500f), label = "pby")
     val pulse = remember { Animatable(1f) }
     LaunchedEffect(mode) { if (Prefs.bubble) { pulse.snapTo(1.06f); pulse.animateTo(1f, spring(0.4f, 320f)) } }
 
-    // The window only changes size when growing (instantly) or after the shrink animation has settled,
-    // so Android never has to re-layout the window on every animation frame -> much smoother.
-    var outerW by remember { mutableStateOf(tw) }
+    // The window only changes size when growing (instantly) or once the springs have really settled,
+    // so Android never has to re-layout the window on every animation frame.
+    val needW = tw + if (splitOn) Prefs.splitGap.dp + 96.dp else 0.dp
+    var outerW by remember { mutableStateOf(needW) }
     var outerH by remember { mutableStateOf(th) }
-    LaunchedEffect(tw, th) {
-        val gw = maxOf(outerW, tw)
-        val gh = maxOf(outerH, th)
-        outerW = gw; outerH = gh
-        if (gw != tw || gh != th) { delay(750); outerW = tw; outerH = th }
+    LaunchedEffect(needW, th) {
+        outerW = maxOf(outerW, needW); outerH = maxOf(outerH, th)
+        if (outerW != needW || outerH != th) {
+            withTimeoutOrNull(1800) {
+                snapshotFlow {
+                    abs(wS.value - tw.value) < 0.5f && abs(hS.value - th.value) < 0.5f &&
+                        abs(splitS.value - (if (splitOn) 1f else 0f)) < 0.01f
+                }.first { it }
+            }
+            delay(80)
+            outerW = needW; outerH = th
+        }
     }
 
     val accent = Color(Prefs.accent)
-    val shape = RoundedCornerShape(r)
     val design = Prefs.design
-    val modeNow by rememberUpdatedState(mode)
+    val bgBrush: Brush = when (design) {
+        2 -> Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118)))
+        0 -> SolidColor(Color(0xFF2B2930))
+        else -> SolidColor(Color(Prefs.color).copy(alpha = Prefs.bgAlpha))
+    }
+    val strokeColor: Color? = when { design == 2 -> Color.White.copy(alpha = .28f); Prefs.outline -> accent.copy(alpha = .6f); else -> null }
 
     Box(Modifier.padding(top = Prefs.topOffset.dp).size(outerW + 40.dp, outerH + 24.dp), contentAlignment = Alignment.TopCenter) {
-        Box(
-            Modifier
-                .graphicsLayer {
-                    scaleX = pulse.value * pressX; scaleY = pulse.value * pressY
-                    alpha = vis; transformOrigin = TransformOrigin(0.5f, 0f)
-                }
-                .shadow(glow.dp, shape, ambientColor = accent, spotColor = accent)
-                .size(w, h).clip(shape)
-                .then(when (design) {
-                    2 -> Modifier.background(Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118))))
-                    0 -> Modifier.background(Color(0xFF2B2930))
-                    else -> Modifier.background(Color(Prefs.color).copy(alpha = Prefs.bgAlpha))
-                })
-                .then(when {
-                    design == 2 -> Modifier.border(1.dp, Color.White.copy(alpha = .28f), shape)
-                    Prefs.outline -> Modifier.border(1.dp, accent.copy(alpha = .6f), shape)
-                    else -> Modifier
-                })
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = { pressed = true; tryAwaitRelease(); pressed = false },
+        Row(Modifier.wrapContentSize(Alignment.TopCenter, unbounded = true), verticalAlignment = Alignment.Top) {
+
+            // ---------------------------------------------------------------- main island
+            Box(
+                Modifier
+                    .graphicsLayer {
+                        val s = pulse.value
+                        scaleX = s * pressX.value; scaleY = s * pressY.value
+                        alpha = visS.value
+                        transformOrigin = TransformOrigin(0.5f, 0f)
+                        shadowElevation = glowS.value.dp.toPx()
+                        ambientShadowColor = accent; spotShadowColor = accent
+                        shape = RoundedCornerShape(rS.value.dp); clip = true
+                    }
+                    .background(bgBrush)
+                    .drawWithContent {
+                        drawContent()
+                        val sc = strokeColor
+                        if (sc != null) {
+                            val sw = 1.dp.toPx()
+                            drawRoundRect(sc, Offset(sw / 2, sw / 2), Size(size.width - sw, size.height - sw),
+                                CornerRadius(rS.value.dp.toPx()), style = Stroke(sw))
+                        }
+                    }
+                    .islandTouch(
+                        onPress = { pressed = it },
                         onTap = {
                             val e = last[0]
                             if (peek && e != null) { launchIntent(e); peek = false; IslandBus.event = null }
-                            else open = !open
+                            else { startPage = 0; open = !open }
                             buzz(ctx)
-                        })
-                }
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures { _, d ->
-                        if (d < -8) { open = false; peek = false; IslandBus.event = null } else if (d > 8) open = true
+                        },
+                        onDown = { startPage = 0; open = true },
+                        onUp = { open = false; peek = false; IslandBus.event = null },
+                        onSwipeSide = { if (Prefs.swipeSwap && mode == Mode.Idle) { swap++; buzz(ctx) } })
+                    .layout { m, _ ->
+                        val wp = wS.value.dp.roundToPx().coerceAtLeast(0)
+                        val hp = hS.value.dp.roundToPx().coerceAtLeast(0)
+                        val p = m.measure(Constraints.fixed(wp, hp))
+                        layout(wp, hp) { p.place(0, 0) }
+                    },
+                contentAlignment = Alignment.TopCenter
+            ) {
+                AnimatedContent(
+                    mode, Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter,
+                    transitionSpec = { (fadeIn(tween(220, 70)) togetherWith fadeOut(tween(110))).apply { sizeTransform = null } },
+                    label = "c"
+                ) { m ->
+                    val (cw, ch) = sizeFor(m, last[0], list.isNotEmpty(), lines)
+                    Box(Modifier.requiredSize(cw, ch)) {
+                        when (m) {
+                            Mode.Idle -> Idle(list, Prefs.split)
+                            Mode.Peek -> Peek(last[0])
+                            Mode.Open -> Expanded(list, tick, startPage)
+                        }
                     }
                 }
-                .pointerInput(Unit) {
-                    var acc = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { acc = 0f },
-                        onDragEnd = { if (Prefs.swipeSwap && abs(acc) > 40f && modeNow == Mode.Idle) { swap++; buzz(ctx) } }
-                    ) { _, d -> acc += d }
-                }
-        ) {
-            AnimatedContent(mode, transitionSpec = { fadeIn(tween(200, 60)) togetherWith fadeOut(tween(100)) }, label = "c") { m ->
-                when (m) {
-                    Mode.Idle -> Idle(list)
-                    Mode.Peek -> Peek(last[0])
-                    Mode.Open -> Expanded(list, tick)
+            }
+
+            // ---------------------------------------------------------------- detached bubble (2nd activity)
+            val bubble = sec
+            if (bubble != null) {
+                Box(Modifier.layout { m, _ ->
+                    val t = splitS.value
+                    val gp = (Prefs.splitGap.dp.toPx() * t).roundToInt()
+                    val p = m.measure(Constraints())
+                    layout(gp + p.width, p.height) { p.place(gp, 0) }
+                }) {
+                    Box(
+                        Modifier
+                            .graphicsLayer {
+                                val t = splitS.value
+                                alpha = (t * visS.value).coerceIn(0f, 1f)
+                                val sc = (0.55f + 0.45f * t)
+                                scaleX = sc * pressBX.value; scaleY = sc * pressBY.value
+                                transformOrigin = TransformOrigin(0.2f, 0f)
+                                shape = CircleShape; clip = true
+                            }
+                            .background(bgBrush)
+                            .then(if (strokeColor != null) Modifier.border(1.dp, strokeColor, CircleShape) else Modifier)
+                            .islandTouch(
+                                onPress = { pressedB = it },
+                                onTap = { startPage = 1; open = true; buzz(ctx) },
+                                onDown = { startPage = 1; open = true },
+                                onUp = { open = false; peek = false; IslandBus.event = null },
+                                onSwipeSide = { if (Prefs.swipeSwap) { swap++; buzz(ctx) } })
+                            .layout { m, _ ->
+                                val t = splitS.value
+                                val hp = Prefs.height.dp.roundToPx()
+                                val p = m.measure(Constraints(maxHeight = hp))
+                                val ww = (max(p.width, hp) * t).roundToInt()
+                                layout(ww, hp) { p.place((ww - p.width) / 2, (hp - p.height) / 2) }
+                            }
+                    ) { SlotBubble(bubble) }
                 }
             }
         }
@@ -292,12 +403,12 @@ private fun IslandContent() {
 
 // ---------------------------------------------------------------- idle pill
 
-@Composable private fun Idle(slots: List<Slot>) {
+@Composable private fun Idle(slots: List<Slot>, split: Boolean) {
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         val a = slots.firstOrNull()
         if (a != null) SlotIcon(a) else Spacer(Modifier.width(1.dp))
-        val b = if (Prefs.dual) slots.getOrNull(1) else null
+        val b = if (Prefs.dual && !(split && slots.size >= 2)) slots.getOrNull(1) else null
         when {
             b != null -> SlotTail(b)
             a != null && a.act == Act.Media && Prefs.albumEq -> EqBars(IslandBus.media?.playing == true)
@@ -312,6 +423,18 @@ private fun IslandContent() {
     if (s.act == Act.Media && art != null)
         Image(art.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape), contentScale = ContentScale.Crop)
     else Icon(s.icon, null, Modifier.size(16.dp), tint = s.tint ?: Color(Prefs.accent))
+}
+
+@Composable private fun SlotBubble(s: Slot) {
+    Row(Modifier.padding(horizontal = 10.dp).animateContentSize(spring(stiffness = Spring.StiffnessMedium)),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        when {
+            s.act == Act.Media -> { SlotIcon(s); if (Prefs.albumEq && IslandBus.media?.playing == true) EqBars(true) }
+            s.text.isNotEmpty() ->
+                Text(s.text, color = s.tint ?: Color(Prefs.accent), maxLines = 1, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            else -> SlotIcon(s)
+        }
+    }
 }
 
 @Composable private fun SlotTail(s: Slot) {
@@ -424,14 +547,14 @@ fun EqBars(active: Boolean) {
 
 // ---------------------------------------------------------------- expanded (pager of cards)
 
-@Composable private fun Expanded(slots: List<Slot>, now: Long) {
+@Composable private fun Expanded(slots: List<Slot>, now: Long, startPage: Int = 0) {
     val timerStart = Prefs.isOn(Act.Timers) && IslandBus.timer == null
     val n = slots.size + if (timerStart) 1 else 0
     if (n == 0) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Nothing active", color = Color.White.copy(alpha = .6f)) }
         return
     }
-    val pager = rememberPagerState { n }
+    val pager = rememberPagerState(initialPage = startPage.coerceIn(0, n - 1)) { n }
     Box(Modifier.fillMaxSize()) {
         HorizontalPager(pager, Modifier.fillMaxSize()) { i ->
             if (i < slots.size) SlotCard(slots[i], now) else TimerStart()

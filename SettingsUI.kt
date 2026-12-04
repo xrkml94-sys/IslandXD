@@ -184,6 +184,7 @@ fun DimensionsPage(back: () -> Unit) {
     SliderRow("Width", Prefs.width, 60f..220f, "${Prefs.width.toInt()} dp") { Prefs.width = it }
     SliderRow("Height", Prefs.height, 20f..60f, "${Prefs.height.toInt()} dp") { Prefs.height = it }
     SliderRow("Top offset (align with camera)", Prefs.topOffset, 0f..60f, "${Prefs.topOffset.toInt()} dp") { Prefs.topOffset = it }
+    SliderRow("Gap between split islands", Prefs.splitGap, 0f..40f, "${Prefs.splitGap.toInt()} dp") { Prefs.splitGap = it }
     SliderRow("Corner radius", Prefs.corner, 6f..40f, "${Prefs.corner.toInt()} dp") { Prefs.corner = it }
     SliderRow("Expanded width", Prefs.expW, 260f..380f, "${Prefs.expW.toInt()} dp") { Prefs.expW = it }
     SliderRow("Expanded height", Prefs.expH, 140f..280f, "${Prefs.expH.toInt()} dp") { Prefs.expH = it }
@@ -207,6 +208,7 @@ fun VisualsPage(back: () -> Unit, openMedia: () -> Unit) {
     SwitchRow(Icons.Default.BubbleChart, "Bubble Effect", Prefs.bubble) { Prefs.bubble = it }
     SwitchRow(Icons.Default.TouchApp, "Liquid Touch Effect", Prefs.liquid) { Prefs.liquid = it }
     SwitchRow(Icons.Default.Dashboard, "Dual Activity on Minimised Island", Prefs.dual) { Prefs.dual = it }
+    SwitchRow(Icons.Default.CallSplit, "Split Into Two Islands (pill + bubble)", Prefs.split) { Prefs.split = it }
     SwitchRow(Icons.Default.Fullscreen, "Always Show Pill", Prefs.alwaysPill) { Prefs.alwaysPill = it }
     NavRow(Icons.Default.MusicNote, "Media Player Customisation", "Preview, controls alignment, layer order & animations", openMedia)
     CurvesCard()
@@ -479,12 +481,20 @@ fun UpdatesPage() {
         OutlinedTextField(Prefs.repo, { Prefs.repo = it }, Modifier.fillMaxWidth(), singleLine = true,
             label = { Text("Repo (owner/name)") })
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button({ Updater.check() }) { Text("Check for updates") }
+            Button({ Updater.check(ctx) }, enabled = Updater.progress < 0f) { Text("Check for updates") }
             if (Updater.url.isNotBlank())
                 OutlinedButton({ ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Updater.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }) { Text("Open release") }
         }
+        if (Updater.available && Updater.progress < 0f)
+            Button({ Updater.downloadAndInstall(ctx) }, Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.CloudDownload, null); Spacer(Modifier.width(8.dp)); Text("Update now to ${Updater.tag}")
+            }
+        if (Updater.progress in 0f..1f)
+            LinearProgressIndicator({ Updater.progress }, Modifier.fillMaxWidth())
+        else if (Updater.progress > 1f)
+            LinearProgressIndicator(Modifier.fillMaxWidth())
         if (Updater.status.isNotEmpty()) Text(Updater.status, style = MaterialTheme.typography.labelLarge)
-        Text("Uses the internet. Private repositories can't be read without a token, so publish a release in a public repo to use this.",
+        Text("Uses the internet. The repo must be public, and its latest release must have an .apk attached (signed with the same key as this app).",
             style = MaterialTheme.typography.labelMedium, color = Color(0xFFB8AAA3))
     }
 }
