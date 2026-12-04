@@ -1,0 +1,30 @@
+name: Build IslandXD APK
+on:
+  push: { branches: [main, master], tags: ['v*'] }
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Arrange flat files
+        shell: bash
+        run: |
+          shopt -s nullglob
+          J=app/src/main/java/com/islandx
+          mkdir -p "$J" app/src/main/res/values app/src/main/res/xml
+          for f in *.kt; do mv -f "$f" "$J/"; done
+          if [ -f AndroidManifest.xml ]; then mv -f AndroidManifest.xml app/src/main/; fi
+          for f in strings.xml styles.xml; do if [ -f "$f" ]; then mv -f "$f" app/src/main/res/values/; fi; done
+          if [ -f accessibility_config.xml ]; then mv -f accessibility_config.xml app/src/main/res/xml/; fi
+          true
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.9 }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: IslandXD-debug, path: app/build/outputs/apk/debug/*.apk }
