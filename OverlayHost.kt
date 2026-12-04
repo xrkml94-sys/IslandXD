@@ -52,7 +52,15 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
             setContent { IslandRoot() }
         }
         view = v
-        wm.addView(v, lp)
+        
+        // ✅ เพิ่ม Try-Catch ป้องกัน Crash ตอนเพิ่ม View
+        try {
+            wm.addView(v, lp)
+        } catch (e: Exception) {
+            android.util.Log.e("OverlayHost", "Failed to add view", e)
+            return
+        }
+        
         lc.currentState = Lifecycle.State.RESUMED
         monitors = Monitors(ctx).also { it.start() }
     }
@@ -60,7 +68,16 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
     fun hide() {
         val v = view ?: return
         monitors?.stop(); monitors = null
-        runCatching { wm.removeView(v) }
+        
+        // ✅ ปลอดภัยก่อนลบ View
+        try {
+            if (v.parent != null) {
+                wm.removeView(v)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("OverlayHost", "Failed to remove view", e)
+        }
+        
         view = null
         lc.currentState = Lifecycle.State.DESTROYED
         vms.clear()
@@ -85,5 +102,15 @@ class IslandAccessibilityService : AccessibilityService() {
         connected = false; host?.hide(); host = null
         return super.onUnbind(intent)
     }
-    override fun onDestroy() { connected = false; host?.hide(); host = null; super.onDestroy() }
+    override fun onDestroy() { 
+        connected = false
+        // ✅ ป้องกัน Crash ตอนปิด Service
+        try {
+            host?.hide()
+        } catch (e: Exception) {
+            android.util.Log.e("IslandAccessibilityService", "Hide error", e)
+        }
+        host = null
+        super.onDestroy()
+    }
 }
