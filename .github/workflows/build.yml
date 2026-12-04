@@ -21,6 +21,17 @@ jobs:
           for f in strings.xml styles.xml; do if [ -f "$f" ]; then mv -f "$f" app/src/main/res/values/; fi; done
           if [ -f accessibility_config.xml ]; then mv -f accessibility_config.xml app/src/main/res/xml/; fi
           true
+      - name: Use fixed signing key
+        shell: bash
+        env:
+          KS: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            mkdir -p ~/.android
+            echo "$KS" | base64 -d > ~/.android/debug.keystore
+          else
+            echo "::warning::Secret KEYSTORE_B64 is missing - APK gets a random key and cannot update an installed app"
+          fi
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
@@ -28,3 +39,8 @@ jobs:
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with: { name: IslandXD-debug, path: app/build/outputs/apk/debug/*.apk }
+      - name: Publish release with APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/debug/*.apk
