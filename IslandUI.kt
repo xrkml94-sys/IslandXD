@@ -346,7 +346,7 @@ private fun IslandContent() {
             ) {
                 AnimatedContent(
                     mode, Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter,
-                    transitionSpec = { (fadeIn(tween(220, 70)) togetherWith fadeOut(tween(110))).apply { sizeTransform = null } },
+                    transitionSpec = { (fadeIn(tween(220, 70)) togetherWith fadeOut(tween(110))) using null },
                     label = "c"
                 ) { m ->
                     val (cw, ch) = sizeFor(m, last[0], list.isNotEmpty(), lines)
