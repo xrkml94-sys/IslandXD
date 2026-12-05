@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -19,6 +20,11 @@ fun IslandRoot() { if (Prefs.enabled) IslandUI() }
 /** Puts the island on screen. type = overlay window type (accessibility overlay draws ABOVE the status bar). */
 class OverlayHost(private val ctx: Context, private val type: Int) :
     LifecycleOwner, SavedStateRegistryOwner, ViewModelStoreOwner {
+
+    companion object {
+        /** The one island window that is currently on screen (guards against two islands at once). */
+        private var active: OverlayHost? = null
+    }
 
     private val lc = LifecycleRegistry(this)
     private val ssc = SavedStateRegistryController.create(this)
@@ -35,6 +41,13 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
 
     fun show() {
         if (view != null) return
+        val a = active
+        if (a != null && a !== this) {
+            val acc = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            if (a.type == acc && type != acc) return   // the accessibility island wins over the fallback one
+            a.hide()
+        }
+        active = this
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -52,32 +65,16 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
             setContent { IslandRoot() }
         }
         view = v
-        
-        // ✅ เพิ่ม Try-Catch ป้องกัน Crash ตอนเพิ่ม View
-        try {
-            wm.addView(v, lp)
-        } catch (e: Exception) {
-            android.util.Log.e("OverlayHost", "Failed to add view", e)
-            return
-        }
-        
+        wm.addView(v, lp)
         lc.currentState = Lifecycle.State.RESUMED
         monitors = Monitors(ctx).also { it.start() }
     }
 
     fun hide() {
+        if (active === this) active = null
         val v = view ?: return
         monitors?.stop(); monitors = null
-        
-        // ✅ ปลอดภัยก่อนลบ View
-        try {
-            if (v.parent != null) {
-                wm.removeView(v)
-            }
-        } catch (e: Exception) {
-            android.util.Log.e("OverlayHost", "Failed to remove view", e)
-        }
-        
+        runCatching { wm.removeView(v) }
         view = null
         lc.currentState = Lifecycle.State.DESTROYED
         vms.clear()
@@ -93,6 +90,7 @@ class IslandAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         Prefs.load(this)
         connected = true
+        host?.hide(); host = null                               // never keep an old copy around
         stopService(Intent(this, IslandService::class.java))   // avoid a duplicate island
         host = OverlayHost(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY).also { it.show() }
     }
@@ -100,17 +98,10 @@ class IslandAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
     override fun onUnbind(intent: Intent?): Boolean {
         connected = false; host?.hide(); host = null
+        // accessibility was switched off -> keep the island alive with the normal overlay
+        if (Prefs.enabled && Settings.canDrawOverlays(this))
+            runCatching { startForegroundService(Intent(this, IslandService::class.java)) }
         return super.onUnbind(intent)
     }
-    override fun onDestroy() { 
-        connected = false
-        // ✅ ป้องกัน Crash ตอนปิด Service
-        try {
-            host?.hide()
-        } catch (e: Exception) {
-            android.util.Log.e("IslandAccessibilityService", "Hide error", e)
-        }
-        host = null
-        super.onDestroy()
-    }
+    override fun onDestroy() { connected = false; host?.hide(); host = null; super.onDestroy() }
 }
