@@ -41,7 +41,15 @@ class MainActivity : ComponentActivity() {
         setContent { MaterialTheme(darkColorScheme()) { Surface(Modifier.fillMaxSize()) { App() } } }
     }
 
-    override fun onResume() { super.onResume(); refresh() }
+    override fun onResume() { super.onResume(); refresh(); ensureIsland() }
+
+    /** Starts the fallback island when needed, or makes sure nothing is missing (also after an app update). */
+    private fun ensureIsland() {
+        if (!Prefs.enabled) return
+        val i = Intent(this, IslandService::class.java)
+        if (IslandAccessibilityService.connected) runCatching { stopService(i) }
+        else if (android.provider.Settings.canDrawOverlays(this)) runCatching { startForegroundService(i) }
+    }
     override fun onPause() { super.onPause(); Prefs.save() }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -115,8 +123,7 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this@MainActivity, "Grant Status Bar Touch Override (or Overlay) first", Toast.LENGTH_LONG).show()
                 } else {
                     Prefs.enabled = on; Prefs.save()
-                    val i = Intent(this@MainActivity, IslandService::class.java)
-                    if (on && !a11yOk) startForegroundService(i) else stopService(i)
+                    if (on) ensureIsland() else runCatching { stopService(Intent(this@MainActivity, IslandService::class.java)) }
                 }
             })
         }

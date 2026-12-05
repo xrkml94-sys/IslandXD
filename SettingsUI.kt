@@ -320,7 +320,7 @@ fun BehaviourPage(back: () -> Unit) {
     val ctx = LocalContext.current
     SubHeader("Behaviour", back)
     SectionTitle("Display & Behavior")
-    SwitchRow(Icons.Default.Lock, "Hide on Lock Screen", Prefs.hideLock) { Prefs.hideLock = it }
+    SwitchRow(Icons.Default.Lock, "Hide on Lock Screen (padlock stays)", Prefs.hideLock) { Prefs.hideLock = it }
     SwitchRow(Icons.Default.ScreenRotation, "Show in Landscape", Prefs.showLandscape) { Prefs.showLandscape = it }
     SwitchRow(Icons.Default.TouchApp, "Swipe to Swap Activities", Prefs.swipeSwap) { Prefs.swipeSwap = it }
     SectionTitle("Interaction & Feedback")

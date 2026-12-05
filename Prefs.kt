@@ -24,7 +24,8 @@ enum class Act(val key: String, val title: String, val alert: Boolean, val defau
     ChargeAlert("chargealert", "Charging Indicator", true, true),
     Ring("ring", "Ring Modes", true, true),
     Airplane("airplane", "Airplane Mode", true, true),
-    Clipboard("clipboard", "Clipboard", true, true)
+    Clipboard("clipboard", "Clipboard", true, true),
+    Lock("lock", "Lock Screen Indicator", true, true)
 }
 
 /** All settings. Observable by Compose, persisted in SharedPreferences. */
@@ -52,8 +53,6 @@ object Prefs {
     var bubble by P("bubble", true)
     var liquid by P("liquid", true)
     var dual by P("dual", true)
-    var split by P("split", true)            // two activities -> two separate islands (pill + bubble)
-    var splitGap by P("splitGap", 8f)        // dp between the two islands (match your camera cut-out)
     var alwaysPill by P("alwaysPill", true)
 
     // ---- animation curves (bounce 0..1, snap = spring stiffness)
@@ -86,7 +85,7 @@ object Prefs {
     var city by P("city", "")
     var chargeLimit by P("chargeLimit", 0f)
     var repo by P("repo", "")
-    var installedTag by P("installedTag", "")
+    var token by P("token", "")
 
     // ---- media player
     var ctrlAlign by P("ctrlAlign", 1)      // 0 left, 1 center, 2 right
@@ -167,7 +166,7 @@ object Prefs {
     }
 
     fun reset() {
-        val keep = setOf("enabled", "stepBase", "stepDay", "lat", "lon", "city", "repo", "installedTag")
+        val keep = setOf("enabled", "stepBase", "stepDay", "lat", "lon", "city", "repo")
         store.keys.toList().filter { it !in keep }.forEach { store.remove(it) }
     }
 }

@@ -42,6 +42,7 @@ object IslandBus {
     var recApi by mutableStateOf(false)
     var inCall by mutableStateOf<Long?>(null)
     var locked by mutableStateOf(false)
+    var unlockFlash by mutableStateOf(false)   // true for ~2 s right after the phone is unlocked
     var alarmAt by mutableStateOf<Long?>(null)
     var ramPct by mutableIntStateOf(0)
     var down by mutableLongStateOf(0L)

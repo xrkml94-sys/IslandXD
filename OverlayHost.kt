@@ -37,7 +37,12 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
     private var view: ComposeView? = null
     private var monitors: Monitors? = null
 
+    private var shownAt = 0L
     init { ssc.performRestore(null); lc.currentState = Lifecycle.State.CREATED }
+
+    /** False when the window was shown but the system has since removed it (permission revoked, display change...). */
+    fun alive(): Boolean = view?.isAttachedToWindow == true || System.currentTimeMillis() - shownAt < 5000L
+    fun isShown(): Boolean = view != null
 
     fun show() {
         if (view != null) return
@@ -51,7 +56,8 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -64,20 +70,28 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
             setViewTreeViewModelStoreOwner(this@OverlayHost)
             setContent { IslandRoot() }
         }
+        try {
+            wm.addView(v, lp)
+        } catch (e: Throwable) {            // no overlay permission / bad token: do not crash the app
+            if (active === this) active = null
+            runCatching { v.disposeComposition() }
+            return
+        }
         view = v
-        wm.addView(v, lp)
+        shownAt = System.currentTimeMillis()
         lc.currentState = Lifecycle.State.RESUMED
-        monitors = Monitors(ctx).also { it.start() }
+        monitors = runCatching { Monitors(ctx).also { it.start() } }.getOrNull()
     }
 
     fun hide() {
         if (active === this) active = null
         val v = view ?: return
-        monitors?.stop(); monitors = null
+        runCatching { monitors?.stop() }; monitors = null
+        runCatching { v.disposeComposition() }
         runCatching { wm.removeView(v) }
         view = null
-        lc.currentState = Lifecycle.State.DESTROYED
-        vms.clear()
+        runCatching { lc.currentState = Lifecycle.State.DESTROYED }
+        runCatching { vms.clear() }
     }
 }
 
@@ -85,23 +99,38 @@ class OverlayHost(private val ctx: Context, private val type: Int) :
 class IslandAccessibilityService : AccessibilityService() {
     companion object { @Volatile var connected = false }
     private var host: OverlayHost? = null
+    private val h = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun build() {
+        host?.hide(); host = null                               // never keep an old copy around
+        host = OverlayHost(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY).also { it.show() }
+    }
+
+    /** Every 20 s: if the island window disappeared without us noticing, put it back. */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!connected) return
+            runCatching { if (host?.alive() != true) build() }
+            h.postDelayed(this, 20_000L)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         Prefs.load(this)
         connected = true
-        host?.hide(); host = null                               // never keep an old copy around
-        stopService(Intent(this, IslandService::class.java))   // avoid a duplicate island
-        host = OverlayHost(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY).also { it.show() }
+        runCatching { stopService(Intent(this, IslandService::class.java)) }   // avoid a duplicate island
+        runCatching { build() }
+        h.removeCallbacks(watchdog); h.postDelayed(watchdog, 20_000L)
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
     override fun onUnbind(intent: Intent?): Boolean {
-        connected = false; host?.hide(); host = null
+        connected = false; h.removeCallbacksAndMessages(null); host?.hide(); host = null
         // accessibility was switched off -> keep the island alive with the normal overlay
         if (Prefs.enabled && Settings.canDrawOverlays(this))
             runCatching { startForegroundService(Intent(this, IslandService::class.java)) }
         return super.onUnbind(intent)
     }
-    override fun onDestroy() { connected = false; host?.hide(); host = null; super.onDestroy() }
+    override fun onDestroy() { connected = false; h.removeCallbacksAndMessages(null); host?.hide(); host = null; super.onDestroy() }
 }
