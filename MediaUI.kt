@@ -65,7 +65,7 @@ fun MediaCard(m: MediaInfo, now: Long, modifier: Modifier = Modifier) {
                 contentScale = ContentScale.Crop, alpha = if (Prefs.fullCover) 0.6f else 0.45f)
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .15f), Color.Black.copy(alpha = .65f)))))
         }
-        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 14.dp), verticalArrangement = Arrangement.SpaceBetween) {
             for (k in Prefs.layerList()) {
                 when (k) {
                     "slider" -> if (Prefs.mediaProgress) Scrubber(m, pos)
@@ -81,38 +81,51 @@ fun MediaCard(m: MediaInfo, now: Long, modifier: Modifier = Modifier) {
 private fun Scrubber(m: MediaInfo, pos: Long) {
     val frac = if (m.duration > 0) (pos.toFloat() / m.duration).coerceIn(0f, 1f) else 0f
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(fmtMs(pos), color = Color.White.copy(alpha = .7f), style = MaterialTheme.typography.labelSmall)
+        Text(fmtMs(pos), Modifier.widthIn(min = 34.dp), color = Color.White.copy(alpha = .75f), maxLines = 1, softWrap = false,
+            style = MaterialTheme.typography.labelSmall)
         Spacer(Modifier.width(8.dp))
-        Box(Modifier.weight(1f).height(14.dp), contentAlignment = Alignment.Center) {
-            if (Prefs.wavyScrub && m.playing) WavyBar(frac)
+        Box(Modifier.weight(1f).height(20.dp), contentAlignment = Alignment.Center) {
+            if (Prefs.wavyScrub) WavyBar(frac, m.playing)
             else LinearProgressIndicator({ frac }, Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
                 color = Color(Prefs.accent), trackColor = Color.White.copy(alpha = .2f))
         }
         Spacer(Modifier.width(8.dp))
-        Text(fmtMs(m.duration), color = Color.White.copy(alpha = .7f), style = MaterialTheme.typography.labelSmall)
+        Text(fmtMs(m.duration), Modifier.widthIn(min = 34.dp), color = Color.White.copy(alpha = .75f), maxLines = 1, softWrap = false,
+            style = MaterialTheme.typography.labelSmall)
     }
 }
 
+/** Material-style wavy progress: wavy played part, straight remaining track, round thumb. Straight when paused. */
 @Composable
-private fun WavyBar(frac: Float) {
+private fun WavyBar(frac: Float, playing: Boolean) {
     val inf = rememberInfiniteTransition(label = "wave")
-    val phase by inf.animateFloat(0f, (2 * Math.PI).toFloat(),
-        androidx.compose.animation.core.infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "ph")
+    val phase by inf.animateFloat(0f, (2 * Math.PI).toFloat(), infiniteRepeatable(tween(1600, easing = LinearEasing)), label = "ph")
     val color = Color(Prefs.accent)
     Canvas(Modifier.fillMaxSize()) {
         val w = size.width
         val mid = size.height / 2
         val sw = 3.dp.toPx()
-        drawLine(Color.White.copy(alpha = .2f), Offset(0f, mid), Offset(w, mid), strokeWidth = sw, cap = StrokeCap.Round)
-        val end = w * frac
-        val path = Path()
-        path.moveTo(0f, mid)
-        var px = 0f
-        while (px <= end) {
-            path.lineTo(px, mid + sin(px / 9.dp.toPx() + phase) * 3.dp.toPx())
-            px += 3f
+        val amp = if (playing) 2.5.dp.toPx() else 0f
+        val len = 16.dp.toPx()
+        val edge = 12.dp.toPx()
+        val gap = 5.dp.toPx()
+        val x = sw + (w - 2 * sw) * frac            // thumb centre
+        if (x + gap < w)
+            drawLine(Color.White.copy(alpha = .25f), Offset(x + gap, mid), Offset(w - sw / 2, mid), strokeWidth = sw, cap = StrokeCap.Round)
+        val end = x - gap
+        if (end > 0f) {
+            val path = Path()
+            var px = 0f
+            var first = true
+            while (px <= end) {
+                val ramp = (px / edge).coerceIn(0f, 1f) * ((end - px) / edge).coerceIn(0f, 1f)
+                val y = mid + sin(px / len * 2f * Math.PI.toFloat() + phase) * amp * ramp
+                if (first) { path.moveTo(px, y); first = false } else path.lineTo(px, y)
+                px += 2f
+            }
+            drawPath(path, color, style = Stroke(width = sw, cap = StrokeCap.Round))
         }
-        drawPath(path, color, style = Stroke(width = sw, cap = StrokeCap.Round))
+        drawLine(color, Offset(x, mid - 7.dp.toPx()), Offset(x, mid + 7.dp.toPx()), strokeWidth = 4.dp.toPx(), cap = StrokeCap.Round)
     }
 }
 
