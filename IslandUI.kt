@@ -1,6 +1,10 @@
 package com.islandx
 
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.net.Uri
 import android.graphics.Bitmap
@@ -10,6 +14,8 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -43,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,7 +57,9 @@ import java.util.Locale
 import kotlin.math.abs
 
 private enum class Mode { Idle, Peek, Open }
-private data class Slot(val act: Act, val icon: ImageVector, val text: String, val tint: Color? = null)
+
+/** lock: 0 = normal activity, 1 = padlock (phone locked), 2 = open padlock (just unlocked). */
+private data class Slot(val act: Act, val icon: ImageVector, val text: String, val tint: Color? = null, val lock: Int = 0)
 
 fun actIcon(a: Act): ImageVector = when (a) {
     Act.Calls -> Icons.Default.Call
@@ -72,6 +81,7 @@ fun actIcon(a: Act): ImageVector = when (a) {
     Act.Ring -> Icons.Default.NotificationsActive
     Act.Airplane -> Icons.Default.AirplanemodeActive
     Act.Clipboard -> Icons.Default.ContentPaste
+    else -> Icons.Default.Lock          // also covers the "Lock Screen Indicator" toggle if Prefs has one
 }
 
 private fun fmtTime(s: Long) = "%d:%02d".format(s / 60, s % 60)
@@ -87,6 +97,10 @@ private fun wmo(c: Int) = when (c) {
 fun damping(b: Float): Float = (1f - b.coerceIn(0f, 1f) * 0.9f).coerceIn(0.1f, 1f)
 private fun <T> curve(b: Float, snap: Float) = spring<T>(damping(b), (snap * Prefs.animSpeed).coerceAtLeast(60f))
 
+/** "Lock Screen Indicator" switch (System Alerts) when Prefs has it, otherwise always on. */
+private fun lockIndicatorOn(): Boolean =
+    Act.values().firstOrNull { it.key == "lock" }?.let { Prefs.isOn(it) } ?: true
+
 private fun islandTypography(): Typography {
     val f = when (Prefs.font) { 1 -> FontFamily.Serif; 2 -> FontFamily.Monospace; 3 -> FontFamily.Cursive; else -> FontFamily.Default }
     val t = Typography()
@@ -98,8 +112,15 @@ private fun islandTypography(): Typography {
 }
 
 /** Persistent activities that currently have something to show, in the user's priority order. */
-private fun slots(now: Long): List<Slot> {
+private fun slots(now: Long, locked: Boolean, flash: Boolean): List<Slot> {
     val out = ArrayList<Slot>()
+    // lock screen: padlock while locked, open green padlock for ~2 s after unlocking
+    if (lockIndicatorOn()) {
+        if (locked) out.add(Slot(Act.Notifs, Icons.Default.Lock, "", Color.White, lock = 1))
+        else if (flash) out.add(Slot(Act.Notifs, Icons.Default.LockOpen, "", Color(0xFF30D158), lock = 2))
+    }
+    // "Hide on Lock Screen": only the padlock stays there
+    if (locked && Prefs.hideLock) return out
     for (a in Prefs.ordered()) {
         if (!Prefs.isOn(a)) continue
         val ic = actIcon(a)
@@ -130,21 +151,48 @@ private fun slots(now: Long): List<Slot> {
 @Composable
 fun IslandUI() {
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    if ((!Prefs.showLandscape && landscape) || (Prefs.hideLock && IslandBus.locked)) return
+    if (!Prefs.showLandscape && landscape) return
+    // hidden on the lock screen only when the padlock indicator is switched off too
+    if (Prefs.hideLock && IslandBus.locked && !lockIndicatorOn()) return
     MaterialTheme(colorScheme = darkColorScheme(), typography = islandTypography()) { IslandContent() }
 }
 
 @Composable
 private fun IslandContent() {
     val ctx = LocalContext.current
-    val ev = IslandBus.event
+    val lockedNow = IslandBus.locked
+    val ev = if (Prefs.hideLock && lockedNow) null else IslandBus.event
     var open by remember { mutableStateOf(false) }
     var peek by remember { mutableStateOf(false) }
     var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var swap by remember { mutableIntStateOf(0) }
     var pressed by remember { mutableStateOf(false) }
+    var unlockFlash by remember { mutableStateOf(false) }
+    var wasLocked by remember { mutableStateOf(lockedNow) }
     val last = remember { arrayOfNulls<IslandEvent>(1) }   // keeps the content on screen while the peek fades out
     if (ev != null) last[0] = ev
+
+    // phone just unlocked -> open padlock for a short moment
+    LaunchedEffect(lockedNow) {
+        val was = wasLocked
+        wasLocked = lockedNow
+        if (was && !lockedNow) { unlockFlash = true; delay(1800); unlockFlash = false }
+        else if (lockedNow) unlockFlash = false
+    }
+    // react to screen on / off / unlock instantly (the 1 s poll in Monitors still runs as a backup)
+    DisposableEffect(ctx) {
+        val kg = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val rx = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                runCatching { IslandBus.locked = kg?.isKeyguardLocked ?: false }
+            }
+        }
+        val f = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT); addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching { ContextCompat.registerReceiver(ctx, rx, f, ContextCompat.RECEIVER_EXPORTED) }
+        onDispose { runCatching { ctx.unregisterReceiver(rx) } }
+    }
 
     LaunchedEffect(ev) {
         if (ev == null) {
@@ -181,7 +229,7 @@ private fun IslandContent() {
         }
     }
 
-    val raw = slots(tick)
+    val raw = slots(tick, lockedNow, unlockFlash)
     val list = if (raw.size > 1) { val k = swap % raw.size; raw.drop(k) + raw.take(k) } else raw
     val le = last[0]
     val mode = when { peek -> Mode.Peek; open -> Mode.Open; else -> Mode.Idle }
@@ -295,6 +343,11 @@ private fun IslandContent() {
 // ---------------------------------------------------------------- idle pill
 
 @Composable private fun Idle(slots: List<Slot>) {
+    // only the padlock: show it centred
+    if (slots.size == 1 && slots[0].lock != 0) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LockGlyph(Modifier.size(18.dp)) }
+        return
+    }
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         val a = slots.firstOrNull()
@@ -309,9 +362,23 @@ private fun IslandContent() {
     }
 }
 
+/** Padlock that pops into an open green padlock when the phone is unlocked. */
+@Composable private fun LockGlyph(mod: Modifier) {
+    val open = !IslandBus.locked
+    AnimatedContent(open, mod,
+        transitionSpec = {
+            (fadeIn(tween(160)) + scaleIn(spring(0.45f, 500f), initialScale = 0.4f)) togetherWith
+                (fadeOut(tween(110)) + scaleOut(targetScale = 0.4f))
+        }, label = "lock") { o ->
+        Icon(if (o) Icons.Default.LockOpen else Icons.Default.Lock, null, Modifier.fillMaxSize(),
+            tint = if (o) Color(0xFF30D158) else Color.White)
+    }
+}
+
 @Composable private fun SlotIcon(s: Slot) {
     val art = IslandBus.media?.art
-    if (s.act == Act.Media && art != null)
+    if (s.lock != 0) LockGlyph(Modifier.size(16.dp))
+    else if (s.act == Act.Media && art != null)
         Image(art.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape), contentScale = ContentScale.Crop)
     else Icon(s.icon, null, Modifier.size(16.dp), tint = s.tint ?: Color(Prefs.accent))
 }
@@ -458,6 +525,7 @@ fun EqBars(active: Boolean) {
 }
 
 @Composable private fun SlotCard(s: Slot, now: Long) {
+    if (s.lock != 0) { LockCard(); return }
     when (s.act) {
         Act.Media -> IslandBus.media?.let { MediaCard(it, now) }
         Act.Calls -> InCallCard(now)
@@ -465,6 +533,17 @@ fun EqBars(active: Boolean) {
         Act.Progress -> ProgressCard()
         Act.Flashlight -> TorchCard()
         else -> StatCard(s)
+    }
+}
+
+@Composable private fun LockCard() {
+    val locked = IslandBus.locked
+    Row(Modifier.fillMaxSize().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+        LockGlyph(Modifier.size(30.dp)); Spacer(Modifier.width(14.dp))
+        Column {
+            Text("Lock screen", color = Color.White.copy(alpha = .7f), style = MaterialTheme.typography.labelMedium)
+            Text(if (locked) "Locked" else "Unlocked", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        }
     }
 }
 
@@ -601,3 +680,4 @@ private fun buzz(c: android.content.Context) {
         c.getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
     }
 }
+
