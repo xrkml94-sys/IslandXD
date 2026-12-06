@@ -8,13 +8,14 @@ import androidx.compose.runtime.*
 sealed class IslandEvent {
     data class Notif(val app: String, val title: String, val text: String, val pkg: String,
                      val intent: PendingIntent?, val avatar: Bitmap? = null, val picture: Bitmap? = null,
-                     val appIcon: Bitmap? = null, val id: Long = System.nanoTime()) : IslandEvent()
+                     val appIcon: Bitmap? = null, val actions: List<Pair<String, PendingIntent>> = emptyList(),
+                     val id: Long = System.nanoTime()) : IslandEvent()
     data class Call(val who: String, val intent: PendingIntent?,
                     val actions: List<Pair<String, PendingIntent>> = emptyList(),
                     val answer: (() -> Unit)? = null, val decline: (() -> Unit)? = null,
                     val avatar: Bitmap? = null, val id: Long = System.nanoTime()) : IslandEvent()
-    data class Charging(val level: Int, val plugged: Boolean, val id: Long = System.nanoTime()) : IslandEvent()
-    data class Bluetooth(val name: String, val connected: Boolean, val id: Long = System.nanoTime()) : IslandEvent()
+    data class Charging(val level: Int, val plugged: Boolean, val watts: Float = 0f, val id: Long = System.nanoTime()) : IslandEvent()
+    data class Bluetooth(val name: String, val connected: Boolean, val battery: Int = -1, val id: Long = System.nanoTime()) : IslandEvent()
     data class Ring(val mode: Int, val id: Long = System.nanoTime()) : IslandEvent()
     data class Airplane(val on: Boolean, val id: Long = System.nanoTime()) : IslandEvent()
     data class Clip(val text: String, val id: Long = System.nanoTime()) : IslandEvent()
@@ -25,8 +26,9 @@ data class MediaInfo(
     val position: Long, val duration: Long, val stamp: Long,
     val next: (() -> Unit)?, val prev: (() -> Unit)?, val toggle: (() -> Unit)?
 )
-data class ProgressInfo(val key: String, val app: String, val title: String, val value: Int, val max: Int, val indeterminate: Boolean)
-data class ChargeInfo(val level: Int, val plugged: Boolean, val full: Boolean)
+data class ProgressInfo(val key: String, val app: String, val title: String, val value: Int, val max: Int, val indeterminate: Boolean,
+                        val text: String = "", val icon: Bitmap? = null)
+data class ChargeInfo(val level: Int, val plugged: Boolean, val full: Boolean, val watts: Float = 0f, val minLeft: Int = -1)
 data class Weather(val temp: Int, val code: Int)
 data class TimerInfo(val totalSec: Int, val startedAt: Long)
 
@@ -42,7 +44,6 @@ object IslandBus {
     var recApi by mutableStateOf(false)
     var inCall by mutableStateOf<Long?>(null)
     var locked by mutableStateOf(false)
-    var unlockFlash by mutableStateOf(false)   // true for ~2 s right after the phone is unlocked
     var alarmAt by mutableStateOf<Long?>(null)
     var ramPct by mutableIntStateOf(0)
     var down by mutableLongStateOf(0L)

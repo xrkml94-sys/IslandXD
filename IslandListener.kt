@@ -1,6 +1,7 @@
 package com.islandx
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
@@ -117,6 +118,11 @@ class IslandListener : NotificationListenerService() {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
     }.getOrDefault(pkg)
 
+    /** Buttons of the notification that don't need typing (Mark as read, Archive, Answer...). */
+    private fun quickActions(n: Notification): List<Pair<String, PendingIntent>> =
+        n.actions?.filter { it.remoteInputs == null && it.actionIntent != null && !it.title.isNullOrBlank() }
+            ?.take(2)?.map { it.title.toString() to it.actionIntent } ?: emptyList()
+
     @Suppress("DEPRECATION")
     private fun picture(x: Bundle): Bitmap? = runCatching {
         var b: Bitmap? = null
@@ -168,9 +174,16 @@ class IslandListener : NotificationListenerService() {
 
         val max = x.getInt("android.progressMax", 0)
         val indet = x.getBoolean("android.progressIndeterminate", false)
-        if (max > 0 || indet) {
-            if (Prefs.isOn(Act.Progress))
-                IslandBus.progress = ProgressInfo(sbn.key, appLabel(pkg), title.ifBlank { appLabel(pkg) }, x.getInt("android.progress", 0), max, indet)
+        // live activities: downloads / uploads, and ongoing navigation (Maps, Waze...), ride or delivery trackers
+        if (max > 0 || indet || n.category == Notification.CATEGORY_NAVIGATION) {
+            if (Prefs.isOn(Act.Progress)) {
+                val prog = x.getInt("android.progress", 0)
+                io.execute {
+                    val label = appLabel(pkg)
+                    val icon = avatar(n) ?: appIcon(pkg)
+                    ui.post { IslandBus.progress = ProgressInfo(sbn.key, label, title.ifBlank { label }, prog, max, indet, big?.takeIf { it.isNotBlank() } ?: text, icon) }
+                }
+            }
             return
         }
 
@@ -181,7 +194,7 @@ class IslandListener : NotificationListenerService() {
         io.execute {
             runCatching {
                 val ev = IslandEvent.Notif(appLabel(pkg), title, big?.takeIf { it.isNotBlank() } ?: text, pkg,
-                    n.contentIntent, avatar(n), picture(x), appIcon(pkg))
+                    n.contentIntent, avatar(n), picture(x), appIcon(pkg), quickActions(n))
                 ui.post { IslandBus.post(ev) }
             }
         }

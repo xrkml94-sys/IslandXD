@@ -1,6 +1,8 @@
 package com.islandx
 
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.graphics.Bitmap
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -8,8 +10,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -72,7 +72,6 @@ fun actIcon(a: Act): ImageVector = when (a) {
     Act.Ring -> Icons.Default.NotificationsActive
     Act.Airplane -> Icons.Default.AirplanemodeActive
     Act.Clipboard -> Icons.Default.ContentPaste
-    Act.Lock -> Icons.Default.Lock
 }
 
 private fun fmtTime(s: Long) = "%d:%02d".format(s / 60, s % 60)
@@ -101,13 +100,6 @@ private fun islandTypography(): Typography {
 /** Persistent activities that currently have something to show, in the user's priority order. */
 private fun slots(now: Long): List<Slot> {
     val out = ArrayList<Slot>()
-    // lock screen: padlock while locked, open padlock for ~2 s after unlocking
-    if (Prefs.isOn(Act.Lock)) {
-        if (IslandBus.locked) out.add(Slot(Act.Lock, Icons.Default.Lock, "", Color.White))
-        else if (IslandBus.unlockFlash) out.add(Slot(Act.Lock, Icons.Default.LockOpen, "", Color(0xFF30D158)))
-    }
-    // "Hide on lock screen": on the lock screen only the padlock stays
-    if (IslandBus.locked && Prefs.hideLock) return out
     for (a in Prefs.ordered()) {
         if (!Prefs.isOn(a)) continue
         val ic = actIcon(a)
@@ -118,7 +110,7 @@ private fun slots(now: Long): List<Slot> {
                 out.add(Slot(a, ic, fmtTime((t.totalSec - (now - t.startedAt) / 1000).coerceAtLeast(0))))
             }
             Act.Progress -> IslandBus.progress?.let { p ->
-                out.add(Slot(a, ic, if (p.max > 0) "${p.value * 100 / p.max}%" else "…"))
+                out.add(Slot(a, ic, if (p.max > 0) "${p.value * 100 / p.max}%" else "Live"))
             }
             Act.ScreenRec -> if (IslandBus.rec || IslandBus.recApi) out.add(Slot(a, ic, "REC", Color(0xFFFF453A)))
             Act.Flashlight -> if (IslandBus.torch) out.add(Slot(a, ic, "On", Color(0xFFFFD740)))
@@ -138,15 +130,14 @@ private fun slots(now: Long): List<Slot> {
 @Composable
 fun IslandUI() {
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    if (!Prefs.showLandscape && landscape) return
-    if (Prefs.hideLock && IslandBus.locked && !Prefs.isOn(Act.Lock)) return
+    if ((!Prefs.showLandscape && landscape) || (Prefs.hideLock && IslandBus.locked)) return
     MaterialTheme(colorScheme = darkColorScheme(), typography = islandTypography()) { IslandContent() }
 }
 
 @Composable
 private fun IslandContent() {
     val ctx = LocalContext.current
-    val ev = if (Prefs.hideLock && IslandBus.locked) null else IslandBus.event
+    val ev = IslandBus.event
     var open by remember { mutableStateOf(false) }
     var peek by remember { mutableStateOf(false) }
     var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -210,8 +201,8 @@ private fun IslandContent() {
         Mode.Open -> Prefs.expH.dp
         Mode.Peek -> when {
             le is IslandEvent.Call -> 116.dp
-            le is IslandEvent.Notif && le.picture != null -> 210.dp
-            le is IslandEvent.Notif -> (60 + (lines - 1) * 15).dp
+            le is IslandEvent.Notif && le.picture != null -> (210 + (if (le.actions.isNotEmpty()) 40 else 0)).dp
+            le is IslandEvent.Notif -> (60 + (lines - 1) * 15 + (if (le.actions.isNotEmpty()) 40 else 0)).dp
             else -> 60.dp
         }
         Mode.Idle -> Prefs.height.dp
@@ -272,7 +263,7 @@ private fun IslandContent() {
                         onPress = { pressed = true; tryAwaitRelease(); pressed = false },
                         onTap = {
                             val e = last[0]
-                            if (peek && e != null) { launchIntent(e); peek = false; IslandBus.event = null }
+                            if (peek && e != null) { launchIntent(ctx, e); peek = false; IslandBus.event = null }
                             else open = !open
                             buzz(ctx)
                         })
@@ -304,10 +295,6 @@ private fun IslandContent() {
 // ---------------------------------------------------------------- idle pill
 
 @Composable private fun Idle(slots: List<Slot>) {
-    if (slots.size == 1 && slots[0].act == Act.Lock) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LockGlyph(Modifier.size(18.dp)) }
-        return
-    }
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         val a = slots.firstOrNull()
@@ -322,22 +309,9 @@ private fun IslandContent() {
     }
 }
 
-/** Padlock that pops into an open green padlock when the phone is unlocked. */
-@Composable private fun LockGlyph(mod: Modifier) {
-    val open = !IslandBus.locked
-    AnimatedContent(open, mod,
-        transitionSpec = { (fadeIn(tween(160)) + scaleIn(spring(0.45f, 500f), initialScale = 0.4f)) togetherWith
-            (fadeOut(tween(110)) + scaleOut(targetScale = 0.4f)) },
-        label = "lock") { o ->
-        Icon(if (o) Icons.Default.LockOpen else Icons.Default.Lock, null, Modifier.fillMaxSize(),
-            tint = if (o) Color(0xFF30D158) else Color.White)
-    }
-}
-
 @Composable private fun SlotIcon(s: Slot) {
     val art = IslandBus.media?.art
-    if (s.act == Act.Lock) LockGlyph(Modifier.size(16.dp))
-    else if (s.act == Act.Media && art != null)
+    if (s.act == Act.Media && art != null)
         Image(art.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape), contentScale = ContentScale.Crop)
     else Icon(s.icon, null, Modifier.size(16.dp), tint = s.tint ?: Color(Prefs.accent))
 }
@@ -373,8 +347,12 @@ fun EqBars(active: Boolean) {
 
 @Composable private fun SimplePeek(ev: IslandEvent?) {
     val (icon, a, b) = when (ev) {
-        is IslandEvent.Charging -> Triple(Icons.Default.BatteryChargingFull, if (ev.plugged) "Charging" else "Unplugged", "${ev.level}%")
-        is IslandEvent.Bluetooth -> Triple(Icons.Default.Bluetooth, ev.name, if (ev.connected) "Connected" else "Disconnected")
+        is IslandEvent.Charging -> Triple(Icons.Default.BatteryChargingFull,
+            if (!ev.plugged) "Unplugged"
+            else (if (ev.watts >= 18f) "Fast charging" else "Charging") + (if (ev.watts >= 1f) " • %.1f W".format(ev.watts) else ""),
+            "${ev.level}%")
+        is IslandEvent.Bluetooth -> Triple(Icons.Default.Bluetooth, ev.name,
+            if (!ev.connected) "Disconnected" else if (ev.battery >= 0) "Connected • ${ev.battery}%" else "Connected")
         is IslandEvent.Ring -> when (ev.mode) {
             0 -> Triple(Icons.Default.VolumeOff, "Silent", "Ring mode")
             1 -> Triple(Icons.Default.Vibration, "Vibrate", "Ring mode")
@@ -419,6 +397,12 @@ fun EqBars(active: Boolean) {
         val pic = ev.picture
         if (pic != null)
             Image(pic.asImageBitmap(), null, Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(16.dp)), contentScale = ContentScale.Crop)
+        if (ev.actions.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ev.actions.forEach { (t, pi) ->
+                FilledTonalButton({ runCatching { pi.send() }; IslandBus.event = null }, Modifier.weight(1f).height(32.dp),
+                    contentPadding = PaddingValues(0.dp)) { Text(t, maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+            }
+        }
     }
 }
 
@@ -524,13 +508,23 @@ fun EqBars(active: Boolean) {
 @Composable private fun ProgressCard() {
     val p = IslandBus.progress ?: return
     Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.Center) {
-        Text(p.app, color = Color.White.copy(alpha = .6f), style = MaterialTheme.typography.labelMedium, maxLines = 1)
-        Text(p.title, color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.height(12.dp))
-        if (p.max > 0) LinearProgressIndicator({ (p.value / p.max.toFloat()).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-            color = Color(Prefs.accent), trackColor = Color.White.copy(alpha = .15f))
-        else LinearProgressIndicator(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-            color = Color(Prefs.accent), trackColor = Color.White.copy(alpha = .15f))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val ic = p.icon
+            if (ic != null) { Image(ic.asImageBitmap(), null, Modifier.size(38.dp).clip(RoundedCornerShape(10.dp))); Spacer(Modifier.width(12.dp)) }
+            Column {
+                Text(p.app, color = Color.White.copy(alpha = .6f), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                Text(p.title, color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (p.text.isNotBlank() && p.text != p.title)
+                    Text(p.text, color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (p.max > 0 || p.indeterminate) {
+            Spacer(Modifier.height(12.dp))
+            if (p.max > 0) LinearProgressIndicator({ (p.value / p.max.toFloat()).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color = Color(Prefs.accent), trackColor = Color.White.copy(alpha = .15f))
+            else LinearProgressIndicator(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color = Color(Prefs.accent), trackColor = Color.White.copy(alpha = .15f))
+        }
     }
 }
 
@@ -551,10 +545,12 @@ fun EqBars(active: Boolean) {
     var sub = ""
     var bar: Float? = null
     when (s.act) {
-        Act.Charging -> { val c = b.charge; title = "Charging"; value = "${c?.level ?: 0}%"
-            sub = if (c?.full == true) "Fully charged" else "Plugged in"; bar = (c?.level ?: 0) / 100f }
+        Act.Charging -> { val c = b.charge; title = if ((c?.watts ?: 0f) >= 18f) "Fast charging" else "Charging"; value = "${c?.level ?: 0}%"
+            val left = c?.minLeft ?: -1
+            sub = (if (c?.full == true) "Fully charged" else if ((c?.watts ?: 0f) >= 1f) "%.1f W".format(c?.watts ?: 0f) else "Plugged in") +
+                (if (left > 0) " • " + (if (left >= 60) "${left / 60}h " else "") + "${left % 60}m left" else "")
+            bar = (c?.level ?: 0) / 100f }
         Act.Alarms -> title = "Next alarm"
-        Act.Lock -> { title = "Lock screen"; value = if (b.locked) "Locked" else "Unlocked" }
         Act.Fps -> { title = "Frame rate"; value = "${b.fps} fps"; sub = "measured on the island window" }
         Act.Ram -> { title = "RAM usage"; value = "${b.ramPct}%"; bar = b.ramPct / 100f }
         Act.Steps -> { title = "Steps today"; value = "${b.steps}" }
@@ -580,9 +576,23 @@ fun EqBars(active: Boolean) {
     }
 }
 
-private fun launchIntent(e: IslandEvent) {
-    val pi = when (e) { is IslandEvent.Notif -> e.intent; is IslandEvent.Call -> e.intent; else -> null }
-    runCatching { pi?.send() }
+private fun launchIntent(ctx: android.content.Context, e: IslandEvent) {
+    runCatching {
+        when (e) {
+            is IslandEvent.Notif -> e.intent?.send()
+            is IslandEvent.Call -> e.intent?.send()
+            is IslandEvent.Clip -> {
+                val t = e.text.trim()
+                val i = when {
+                    t.startsWith("http://") || t.startsWith("https://") -> Intent(Intent.ACTION_VIEW, Uri.parse(t))
+                    Regex("^[+0-9][0-9 ()-]{5,}$").matches(t) -> Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + t.replace(" ", "")))
+                    else -> null
+                }
+                if (i != null) ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            else -> {}
+        }
+    }
 }
 
 private fun buzz(c: android.content.Context) {

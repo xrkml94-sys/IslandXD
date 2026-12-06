@@ -66,14 +66,15 @@ class Monitors(private val ctx: Context) {
     }
 
     private val h = Handler(Looper.getMainLooper())
-    private val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-    private val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-    private val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    private val actm = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    private val clip = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val kg = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-    private val tel = ctx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+    private val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    private val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val actm = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    private val clip = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val kg = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+    private val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+    private val tel = ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
     private var torchId: String? = null
     private var lastRx = -1L
     private var lastTx = -1L
@@ -87,33 +88,44 @@ class Monitors(private val ctx: Context) {
     private val torchCb = object : CameraManager.TorchCallback() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) { torchId = cameraId; IslandBus.torch = enabled }
     }
-    fun flip() { val id = torchId ?: return; runCatching { cm?.setTorchMode(id, !IslandBus.torch) } }
+    fun flip() { val id = torchId ?: return; runCatching { cm.setTorchMode(id, !IslandBus.torch) } }
 
     // ---------- calls ----------
-    private fun answer() { runCatching { tel?.acceptRingingCall() } }
-    fun hang() { runCatching { tel?.endCall() } }
+    private fun answer() { runCatching { tel.acceptRingingCall() } }
+    fun hang() { runCatching { tel.endCall() } }
 
     // ---------- broadcasts ----------
     private val rx = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) { runCatching { handle(i) } }
-
-        private fun handle(i: Intent) {
+        override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_SCREEN_OFF -> { pollLock(); h.postDelayed({ pollLock() }, 300) }
-                Intent.ACTION_USER_PRESENT -> pollLock()
-                Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED -> {
+                Intent.ACTION_POWER_CONNECTED -> {
                     battery()
-                    IslandBus.post(IslandEvent.Charging(IslandBus.charge?.level ?: 0, i.action == Intent.ACTION_POWER_CONNECTED))
+                    // wait a moment so the charging current has settled, then show the real charging speed
+                    h.postDelayed({
+                        battery()
+                        val ch = IslandBus.charge
+                        IslandBus.post(IslandEvent.Charging(ch?.level ?: 0, true, ch?.watts ?: 0f))
+                    }, 1200)
+                }
+                Intent.ACTION_POWER_DISCONNECTED -> {
+                    battery()
+                    IslandBus.post(IslandEvent.Charging(IslandBus.charge?.level ?: 0, false))
                 }
                 Intent.ACTION_BATTERY_CHANGED -> battery()
-                AudioManager.RINGER_MODE_CHANGED_ACTION -> IslandBus.post(IslandEvent.Ring(audio?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL))
+                AudioManager.RINGER_MODE_CHANGED_ACTION -> IslandBus.post(IslandEvent.Ring(audio.ringerMode))
                 Intent.ACTION_AIRPLANE_MODE_CHANGED -> IslandBus.post(IslandEvent.Airplane(i.getBooleanExtra("state", false)))
                 BluetoothDevice.ACTION_ACL_CONNECTED, BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     val d: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33)
                         i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                     else @Suppress("DEPRECATION") i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                     val name = runCatching { d?.name }.getOrNull() ?: "Bluetooth device"
-                    IslandBus.post(IslandEvent.Bluetooth(name, i.action == BluetoothDevice.ACTION_ACL_CONNECTED))
+                    val on = i.action == BluetoothDevice.ACTION_ACL_CONNECTED
+                    IslandBus.post(IslandEvent.Bluetooth(name, on))
+                    if (on) h.postDelayed({
+                        // headset battery (hidden API; silently skipped when the phone does not allow it)
+                        val b = runCatching { BluetoothDevice::class.java.getMethod("getBatteryLevel").invoke(d) as Int }.getOrDefault(-1)
+                        if (b in 0..100) IslandBus.post(IslandEvent.Bluetooth(name, true, b))
+                    }, 1800)
                 }
                 AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED -> alarm()
                 TelephonyManager.ACTION_PHONE_STATE_CHANGED -> when (i.getStringExtra(TelephonyManager.EXTRA_STATE)) {
@@ -138,7 +150,16 @@ class Monitors(private val ctx: Context) {
         val lvl = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / scale
         val plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
         val full = b.getIntExtra(BatteryManager.EXTRA_STATUS, 0) == BatteryManager.BATTERY_STATUS_FULL
-        IslandBus.charge = ChargeInfo(lvl, plugged, full)
+        var w = 0f
+        var mins = -1
+        if (plugged) {
+            val cur = kotlin.math.abs(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW))
+            val mA = if (cur > 20000) cur / 1000f else cur.toFloat()      // most phones report microamps
+            w = mA * (b.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) / 1000f) / 1000f
+            val ms = if (Build.VERSION.SDK_INT >= 28) bm.computeChargeTimeRemaining() else -1L
+            if (ms > 0) mins = (ms / 60000).toInt()
+        }
+        IslandBus.charge = ChargeInfo(lvl, plugged, full, w, mins)
         val limit = Prefs.chargeLimit.toInt()
         if (limit > 0 && plugged && lvl >= limit) {
             if (!limitAlerted) {
@@ -148,28 +169,12 @@ class Monitors(private val ctx: Context) {
         } else limitAlerted = false
     }
 
-    // ---------- lock screen ----------
-    private val clearUnlock = Runnable { IslandBus.unlockFlash = false }
-
-    /** Keeps IslandBus.locked in sync with the keyguard and fires a short "unlocked" flash when it opens. */
-    private fun pollLock() {
-        val now = runCatching { kg?.isKeyguardLocked }.getOrNull() ?: false
-        val was = IslandBus.locked
-        if (now == was) return
-        IslandBus.locked = now
-        h.removeCallbacks(clearUnlock)
-        if (was && !now) {
-            IslandBus.unlockFlash = true
-            h.postDelayed(clearUnlock, 1800)
-        } else IslandBus.unlockFlash = false
-    }
-
-    private fun alarm() { IslandBus.alarmAt = runCatching { am?.nextAlarmClock?.triggerTime }.getOrNull() }
+    private fun alarm() { IslandBus.alarmAt = runCatching { am.nextAlarmClock?.triggerTime }.getOrNull() }
 
     // ---------- clipboard ----------
     private val clipL = ClipboardManager.OnPrimaryClipChangedListener {
         runCatching {
-            val t = clip?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
+            val t = clip.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
             if (!t.isNullOrBlank()) IslandBus.post(IslandEvent.Clip(t.trim().take(80)))
         }
     }
@@ -186,27 +191,26 @@ class Monitors(private val ctx: Context) {
     }
     private fun startSteps() {
         if (!granted("android.permission.ACTIVITY_RECOGNITION")) return
-        sm?.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let { sm?.registerListener(stepL, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let { sm.registerListener(stepL, it, SensorManager.SENSOR_DELAY_NORMAL) }
     }
 
     // ---------- 1-second poll ----------
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
-            runCatching {
-                pollLock()
-                if (Prefs.isOn(Act.Ram)) {
-                    val mi = ActivityManager.MemoryInfo(); actm?.getMemoryInfo(mi)
-                    if (mi.totalMem > 0) IslandBus.ramPct = ((mi.totalMem - mi.availMem) * 100 / mi.totalMem).toInt()
-                }
-                if (Prefs.isOn(Act.Wifi)) {
-                    val r = TrafficStats.getTotalRxBytes(); val t = TrafficStats.getTotalTxBytes()
-                    if (lastRx >= 0 && r >= 0) { IslandBus.down = (r - lastRx).coerceAtLeast(0); IslandBus.up = (t - lastTx).coerceAtLeast(0) }
-                    lastRx = r; lastTx = t
-                }
-                if (Prefs.isOn(Act.Alarms)) alarm()
+            IslandBus.locked = runCatching { kg.isKeyguardLocked }.getOrDefault(false)
+            if (IslandBus.charge?.plugged == true) battery()   // live charging speed
+            if (Prefs.isOn(Act.Ram)) {
+                val mi = ActivityManager.MemoryInfo(); actm.getMemoryInfo(mi)
+                if (mi.totalMem > 0) IslandBus.ramPct = ((mi.totalMem - mi.availMem) * 100 / mi.totalMem).toInt()
             }
-            if (running) h.postDelayed(this, 1000)
+            if (Prefs.isOn(Act.Wifi)) {
+                val r = TrafficStats.getTotalRxBytes(); val t = TrafficStats.getTotalTxBytes()
+                if (lastRx >= 0 && r >= 0) { IslandBus.down = (r - lastRx).coerceAtLeast(0); IslandBus.up = (t - lastTx).coerceAtLeast(0) }
+                lastRx = r; lastTx = t
+            }
+            if (Prefs.isOn(Act.Alarms)) alarm()
+            h.postDelayed(this, 1000)
         }
     }
 
@@ -248,15 +252,12 @@ class Monitors(private val ctx: Context) {
             addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED); addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED)
             addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
-            addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_USER_PRESENT)
         }
-        runCatching { ContextCompat.registerReceiver(ctx, rx, f, ContextCompat.RECEIVER_EXPORTED) }
-        runCatching { battery(); alarm() }
-        IslandBus.locked = false; IslandBus.unlockFlash = false
-        pollLock()
-        runCatching { cm?.registerTorchCallback(torchCb, h) }
-        runCatching { clip?.addPrimaryClipChangedListener(clipL) }
-        runCatching { startSteps() }
+        ContextCompat.registerReceiver(ctx, rx, f, ContextCompat.RECEIVER_EXPORTED)
+        battery(); alarm()
+        runCatching { cm.registerTorchCallback(torchCb, h) }
+        runCatching { clip.addPrimaryClipChangedListener(clipL) }
+        startSteps()
         startScreenRecordWatch()
         h.post(tick); h.post(weatherTask)
     }
@@ -290,10 +291,9 @@ class Monitors(private val ctx: Context) {
         if (instance === this) instance = null
         stopScreenRecordWatch()
         runCatching { ctx.unregisterReceiver(rx) }
-        runCatching { cm?.unregisterTorchCallback(torchCb) }
-        runCatching { clip?.removePrimaryClipChangedListener(clipL) }
-        runCatching { sm?.unregisterListener(stepL) }
+        runCatching { cm.unregisterTorchCallback(torchCb) }
+        runCatching { clip.removePrimaryClipChangedListener(clipL) }
+        runCatching { sm.unregisterListener(stepL) }
         h.removeCallbacksAndMessages(null)
-        IslandBus.unlockFlash = false
     }
 }
