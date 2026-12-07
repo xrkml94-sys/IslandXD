@@ -11,6 +11,12 @@ import android.graphics.Bitmap
 import android.os.VibrationEffect
 import android.os.Vibrator
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -270,6 +276,8 @@ private fun IslandContent() {
     val pressY by animateFloatAsState(if (pressed && Prefs.liquid) 0.93f else 1f, spring(0.45f, 500f), label = "py")
     val pulse = remember { Animatable(1f) }
     LaunchedEffect(mode) { if (Prefs.bubble) { pulse.snapTo(1.06f); pulse.animateTo(1f, spring(0.4f, 320f)) } }
+    val trackKey = IslandBus.media?.let { it.title + "\u0001" + it.artist }
+    LaunchedEffect(trackKey) { if (trackKey != null && Prefs.bubble) { pulse.snapTo(1.045f); pulse.animateTo(1f, spring(0.35f, 300f)) } }
 
     // The window only changes size when growing (instantly) or after the shrink animation has settled,
     // so Android never has to re-layout the window on every animation frame -> much smoother.
@@ -329,7 +337,10 @@ private fun IslandContent() {
                     ) { _, d -> acc += d }
                 }
         ) {
-            AnimatedContent(mode, transitionSpec = { fadeIn(tween(200, 60)) togetherWith fadeOut(tween(100)) }, label = "c") { m ->
+            AnimatedContent(mode, transitionSpec = {
+                (fadeIn(tween(240, 70)) + scaleIn(spring(0.78f, 380f), initialScale = 0.86f, transformOrigin = TransformOrigin(0.5f, 0f))) togetherWith
+                    (fadeOut(tween(110)) + scaleOut(tween(180), targetScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 0f)))
+            }, label = "c") { m ->
                 when (m) {
                     Mode.Idle -> Idle(list)
                     Mode.Peek -> Peek(last[0])
@@ -351,15 +362,32 @@ private fun IslandContent() {
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         val a = slots.firstOrNull()
-        if (a != null) SlotIcon(a) else Spacer(Modifier.width(1.dp))
+        if (a != null) AnimatedContent(a,
+            contentKey = { if (it.lock != 0) "lock" else it.act.name },
+            transitionSpec = {
+                (fadeIn(tween(180)) + scaleIn(spring(0.55f, 520f), initialScale = 0.5f)) togetherWith
+                    (fadeOut(tween(100)) + scaleOut(targetScale = 0.6f))
+            }, label = "ic") { SlotIcon(it) }
+        else Spacer(Modifier.width(1.dp))
         val b = if (Prefs.dual) slots.getOrNull(1) else null
         when {
             b != null -> SlotTail(b)
             a != null && a.act == Act.Media && Prefs.albumEq -> EqBars(IslandBus.media?.playing == true)
-            a != null && a.text.isNotEmpty() ->
-                Text(a.text, color = a.tint ?: Color(Prefs.accent), maxLines = 1, style = MaterialTheme.typography.labelSmall)
+            a != null && a.text.isNotEmpty() -> SlotText(a)
         }
     }
+}
+
+/** Text of an activity; clock-like values roll up/down when they change. */
+@Composable private fun SlotText(s: Slot) {
+    val style = MaterialTheme.typography.labelSmall
+    val c = s.tint ?: Color(Prefs.accent)
+    if (s.act == Act.Timers || s.act == Act.Calls || s.act == Act.Alarms)
+        AnimatedContent(s.text, transitionSpec = {
+            (slideInVertically(tween(240)) { it / 2 } + fadeIn(tween(180))) togetherWith
+                (slideOutVertically(tween(180)) { -it / 2 } + fadeOut(tween(120)))
+        }, label = "txt") { t -> Text(t, color = c, maxLines = 1, style = style) }
+    else Text(s.text, color = c, maxLines = 1, style = style)
 }
 
 /** Padlock that pops into an open green padlock when the phone is unlocked. */
@@ -379,14 +407,15 @@ private fun IslandContent() {
     val art = IslandBus.media?.art
     if (s.lock != 0) LockGlyph(Modifier.size(16.dp))
     else if (s.act == Act.Media && art != null)
-        Image(art.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+        Crossfade(art, animationSpec = tween(420), label = "art") { b ->
+            Image(b.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+        }
     else Icon(s.icon, null, Modifier.size(16.dp), tint = s.tint ?: Color(Prefs.accent))
 }
 
 @Composable private fun SlotTail(s: Slot) {
     if (s.act == Act.Media) EqBars(IslandBus.media?.playing == true)
-    else if (s.text.isNotEmpty())
-        Text(s.text, color = s.tint ?: Color(Prefs.accent), maxLines = 1, style = MaterialTheme.typography.labelSmall)
+    else if (s.text.isNotEmpty()) SlotText(s)
     else Icon(s.icon, null, Modifier.size(16.dp), tint = s.tint ?: Color(Prefs.accent))
 }
 
@@ -517,8 +546,10 @@ fun EqBars(active: Boolean) {
         }
         if (n > 1) Row(Modifier.align(Alignment.BottomCenter).padding(bottom = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             repeat(n) { i ->
-                Box(Modifier.size(5.dp).clip(CircleShape)
-                    .background(if (pager.currentPage == i) Color(Prefs.accent) else Color.White.copy(alpha = .25f)))
+                val sel = pager.currentPage == i
+                val dw by animateDpAsState(if (sel) 14.dp else 5.dp, spring(0.6f, 500f), label = "dw$i")
+                val dc by animateColorAsState(if (sel) Color(Prefs.accent) else Color.White.copy(alpha = .25f), tween(200), label = "dc$i")
+                Box(Modifier.size(dw, 5.dp).clip(CircleShape).background(dc))
             }
         }
     }
@@ -527,12 +558,32 @@ fun EqBars(active: Boolean) {
 @Composable private fun SlotCard(s: Slot, now: Long) {
     if (s.lock != 0) { LockCard(); return }
     when (s.act) {
-        Act.Media -> IslandBus.media?.let { MediaCard(it, now) }
+        Act.Media -> IslandBus.media?.let { MediaSwap(it, now) }
         Act.Calls -> InCallCard(now)
         Act.Timers -> TimerCard(now)
         Act.Progress -> ProgressCard()
         Act.Flashlight -> TorchCard()
         else -> StatCard(s)
+    }
+}
+
+/**
+ * Wraps the media card so a new song slides / fades in while the old one slides out.
+ * The old card keeps showing the OLD title and cover while it leaves; the live card always uses live data.
+ */
+@Composable private fun MediaSwap(live: MediaInfo, now: Long) {
+    val track = remember(live.title, live.artist) { live }
+    AnimatedContent(track, Modifier.fillMaxSize(),
+        transitionSpec = {
+            (slideInHorizontally(spring(0.82f, 320f)) { it / 3 } + fadeIn(tween(300, 80)) +
+                scaleIn(spring(0.8f, 320f), initialScale = 0.94f)) togetherWith
+                (slideOutHorizontally(tween(240)) { -it / 3 } + fadeOut(tween(180)) + scaleOut(tween(240), targetScale = 0.94f))
+        }, label = "track") { t ->
+        val isLive = t.title == live.title && t.artist == live.artist
+        MediaCard(
+            if (isLive) live else t.copy(playing = live.playing, position = live.position, stamp = live.stamp,
+                duration = live.duration, next = live.next, prev = live.prev, toggle = live.toggle),
+            now)
     }
 }
 
@@ -680,4 +731,3 @@ private fun buzz(c: android.content.Context) {
         c.getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
     }
 }
-
