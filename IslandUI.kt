@@ -41,7 +41,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -64,7 +72,7 @@ import kotlin.math.abs
 
 private enum class Mode { Idle, Peek, Open }
 
-/** lock: 0 = normal activity, 1 = padlock (phone locked), 2 = open padlock (just unlocked). */
+/** lock: 0 = normal activity, 1 = padlock (phone locked), 2 = open padlock (just unlocked), 3 = Face ID scanning, 4 = Face ID success. */
 private data class Slot(val act: Act, val icon: ImageVector, val text: String, val tint: Color? = null, val lock: Int = 0)
 
 fun actIcon(a: Act): ImageVector = when (a) {
@@ -118,11 +126,13 @@ private fun islandTypography(): Typography {
 }
 
 /** Persistent activities that currently have something to show, in the user's priority order. */
-private fun slots(now: Long, locked: Boolean, flash: Boolean): List<Slot> {
+private fun slots(now: Long, locked: Boolean, flash: Boolean, face: Int): List<Slot> {
     val out = ArrayList<Slot>()
     // lock screen: padlock while locked, open green padlock for ~2 s after unlocking
     if (lockIndicatorOn()) {
-        if (locked) out.add(Slot(Act.Notifs, Icons.Default.Lock, "", Color.White, lock = 1))
+        if (face == 1) out.add(Slot(Act.Notifs, Icons.Default.Face, "", Color.White, lock = 3))
+        else if (face == 2) out.add(Slot(Act.Notifs, Icons.Default.Face, "", Color(0xFF30D158), lock = 4))
+        else if (locked) out.add(Slot(Act.Notifs, Icons.Default.Lock, "", Color.White, lock = 1))
         else if (flash) out.add(Slot(Act.Notifs, Icons.Default.LockOpen, "", Color(0xFF30D158), lock = 2))
     }
     // "Hide on Lock Screen": only the padlock stays there
@@ -175,6 +185,8 @@ private fun IslandContent() {
     var pressed by remember { mutableStateOf(false) }
     var unlockFlash by remember { mutableStateOf(false) }
     var wasLocked by remember { mutableStateOf(lockedNow) }
+    var face by remember { mutableIntStateOf(0) }       // 0 none, 1 scanning, 2 success
+    var scanSeq by remember { mutableIntStateOf(0) }    // +1 every time the screen turns on while locked
     val last = remember { arrayOfNulls<IslandEvent>(1) }   // keeps the content on screen while the peek fades out
     if (ev != null) last[0] = ev
 
@@ -182,8 +194,18 @@ private fun IslandContent() {
     LaunchedEffect(lockedNow) {
         val was = wasLocked
         wasLocked = lockedNow
-        if (was && !lockedNow) { unlockFlash = true; delay(1800); unlockFlash = false }
-        else if (lockedNow) unlockFlash = false
+        if (was && !lockedNow) {
+            if (face == 1) { face = 2; buzz(ctx); delay(1500); face = 0 }          // unlocked while "scanning" -> Face ID success
+            else { unlockFlash = true; delay(1800); unlockFlash = false }
+        } else if (lockedNow) { unlockFlash = false; if (face == 2) face = 0 }
+    }
+    // screen turned on while locked -> Face ID style scanning; gives up quietly after 3.5 s
+    LaunchedEffect(scanSeq) {
+        if (scanSeq > 0 && IslandBus.locked && lockIndicatorOn()) {
+            face = 1
+            delay(3500)
+            if (face == 1) face = 0
+        }
     }
     // react to screen on / off / unlock instantly (the 1 s poll in Monitors still runs as a backup)
     DisposableEffect(ctx) {
@@ -191,6 +213,8 @@ private fun IslandContent() {
         val rx = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 runCatching { IslandBus.locked = kg?.isKeyguardLocked ?: false }
+                if (i.action == Intent.ACTION_SCREEN_ON && IslandBus.locked) scanSeq++
+                if (i.action == Intent.ACTION_SCREEN_OFF) face = 0
             }
         }
         val f = IntentFilter().apply {
@@ -212,6 +236,7 @@ private fun IslandContent() {
         }
     }
     LaunchedEffect(open) { if (open) { delay((Prefs.expandSec * 1000).toLong()); open = false } }
+
     LaunchedEffect(Unit) {
         while (true) {
             tick = System.currentTimeMillis()
@@ -235,12 +260,13 @@ private fun IslandContent() {
         }
     }
 
-    val raw = slots(tick, lockedNow, unlockFlash)
+    val raw = slots(tick, lockedNow, unlockFlash, face)
     val list = if (raw.size > 1) { val k = swap % raw.size; raw.drop(k) + raw.take(k) } else raw
     val le = last[0]
     val mode = when { peek -> Mode.Peek; open -> Mode.Open; else -> Mode.Idle }
     val hidden = !Prefs.alwaysPill && mode == Mode.Idle && list.isEmpty()
     val lines = Prefs.maxLines.toInt().coerceIn(1, 6)
+    val faceBig = face != 0 && mode == Mode.Idle && lockIndicatorOn()
 
     val tw: Dp = if (hidden) 0.dp else when (mode) {
         Mode.Open -> Prefs.expW.dp
@@ -249,7 +275,7 @@ private fun IslandContent() {
             le is IslandEvent.Notif && le.picture != null -> 320.dp
             else -> 300.dp
         }
-        Mode.Idle -> if (list.isNotEmpty()) (Prefs.width + 40).dp else Prefs.width.dp
+        Mode.Idle -> if (list.isNotEmpty()) (Prefs.width + 40 + (if (faceBig) 24 else 0)).dp else Prefs.width.dp
     }
     val th: Dp = if (hidden) 0.dp else when (mode) {
         Mode.Open -> Prefs.expH.dp
@@ -259,7 +285,7 @@ private fun IslandContent() {
             le is IslandEvent.Notif -> (60 + (lines - 1) * 15 + (if (le.actions.isNotEmpty()) 40 else 0)).dp
             else -> 60.dp
         }
-        Mode.Idle -> Prefs.height.dp
+        Mode.Idle -> Prefs.height.dp + (if (faceBig) 14.dp else 0.dp)
     }
 
     val spec = when {
@@ -356,14 +382,22 @@ private fun IslandContent() {
 @Composable private fun Idle(slots: List<Slot>) {
     // only the padlock: show it centred
     if (slots.size == 1 && slots[0].lock != 0) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LockGlyph(Modifier.size(18.dp)) }
+        val l = slots[0].lock
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            AnimatedContent(l >= 3, transitionSpec = {
+                (fadeIn(tween(160)) + scaleIn(spring(0.55f, 520f), initialScale = 0.5f)) togetherWith
+                    (fadeOut(tween(100)) + scaleOut(targetScale = 0.6f))
+            }, label = "lk") { isFace ->
+                if (isFace) FaceIdGlyph(l == 4, Modifier.size(28.dp)) else LockGlyph(Modifier.size(18.dp))
+            }
+        }
         return
     }
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         val a = slots.firstOrNull()
         if (a != null) AnimatedContent(a,
-            contentKey = { if (it.lock != 0) "lock" else it.act.name },
+            contentKey = { if (it.lock >= 3) "face" else if (it.lock != 0) "lock" else it.act.name },
             transitionSpec = {
                 (fadeIn(tween(180)) + scaleIn(spring(0.55f, 520f), initialScale = 0.5f)) togetherWith
                     (fadeOut(tween(100)) + scaleOut(targetScale = 0.6f))
@@ -390,6 +424,51 @@ private fun IslandContent() {
     else Text(s.text, color = c, maxLines = 1, style = style)
 }
 
+/** Face ID style glyph: corner brackets + face + sweeping scan line; becomes a green check ring on success. */
+@Composable private fun FaceIdGlyph(success: Boolean, mod: Modifier) {
+    val inf = rememberInfiniteTransition(label = "scan")
+    val sweep by inf.animateFloat(0.2f, 0.8f,
+        infiniteRepeatable(tween(850, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "sweep")
+    val ok by animateFloatAsState(if (success) 1f else 0f, tween(480, easing = FastOutSlowInEasing), label = "ok")
+    val pop by animateFloatAsState(if (success) 1f else 0.92f, spring(0.4f, 420f), label = "pop")
+    val scanColor = Color(0xFF64D2FF)
+    val green = Color(0xFF30D158)
+    Canvas(mod.graphicsLayer { scaleX = pop; scaleY = pop }) {
+        val s = size.minDimension
+        val sw = s * 0.075f
+        val round = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val a = 1f - ok
+        if (a > 0.01f) {
+            val len = s * 0.30f
+            val r = s * 0.17f
+            val frame = Path().apply {
+                moveTo(0f, len); lineTo(0f, r); arcTo(Rect(0f, 0f, 2 * r, 2 * r), 180f, 90f, false); lineTo(len, 0f)
+                moveTo(s - len, 0f); lineTo(s - r, 0f); arcTo(Rect(s - 2 * r, 0f, s, 2 * r), 270f, 90f, false); lineTo(s, len)
+                moveTo(s, s - len); lineTo(s, s - r); arcTo(Rect(s - 2 * r, s - 2 * r, s, s), 0f, 90f, false); lineTo(s - len, s)
+                moveTo(len, s); lineTo(r, s); arcTo(Rect(0f, s - 2 * r, 2 * r, s), 90f, 90f, false); lineTo(0f, s - len)
+            }
+            val white = Color.White.copy(alpha = a)
+            drawPath(frame, white, style = round)
+            drawLine(white, Offset(s * .36f, s * .34f), Offset(s * .36f, s * .46f), sw, StrokeCap.Round)
+            drawLine(white, Offset(s * .64f, s * .34f), Offset(s * .64f, s * .46f), sw, StrokeCap.Round)
+            val nose = Path().apply { moveTo(s * .5f, s * .38f); lineTo(s * .5f, s * .56f); lineTo(s * .44f, s * .58f) }
+            drawPath(nose, white, style = round)
+            drawArc(white, 25f, 130f, false, Offset(s * .34f, s * .5f), Size(s * .32f, s * .24f), style = round)
+            val y = s * sweep
+            drawLine(scanColor.copy(alpha = a), Offset(s * .12f, y), Offset(s * .88f, y), sw * 0.8f, StrokeCap.Round)
+        }
+        if (ok > 0.01f) {
+            drawCircle(green.copy(alpha = ok), radius = s * 0.46f * ok, style = Stroke(sw))
+            val check = Path().apply { moveTo(s * .28f, s * .52f); lineTo(s * .44f, s * .67f); lineTo(s * .73f, s * .35f) }
+            val pm = PathMeasure()
+            pm.setPath(check, false)
+            val seg = Path()
+            pm.getSegment(0f, pm.length * ok, seg, true)
+            drawPath(seg, green, style = round)
+        }
+    }
+}
+
 /** Padlock that pops into an open green padlock when the phone is unlocked. */
 @Composable private fun LockGlyph(mod: Modifier) {
     val open = !IslandBus.locked
@@ -405,7 +484,8 @@ private fun IslandContent() {
 
 @Composable private fun SlotIcon(s: Slot) {
     val art = IslandBus.media?.art
-    if (s.lock != 0) LockGlyph(Modifier.size(16.dp))
+    if (s.lock >= 3) FaceIdGlyph(s.lock == 4, Modifier.size(18.dp))
+    else if (s.lock != 0) LockGlyph(Modifier.size(16.dp))
     else if (s.act == Act.Media && art != null)
         Crossfade(art, animationSpec = tween(420), label = "art") { b ->
             Image(b.asImageBitmap(), null, Modifier.size(22.dp).clip(CircleShape), contentScale = ContentScale.Crop)
