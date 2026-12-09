@@ -55,6 +55,7 @@ object Prefs {
     var bubble by P("bubble", true)
     var liquid by P("liquid", true)
     var dual by P("dual", true)
+    var splitBubbles by P("splitBubbles", true)   // two activities on the idle island -> two separate bubbles
     var alwaysPill by P("alwaysPill", true)
 
     // ---- animation curves (bounce 0..1, snap = spring stiffness)
