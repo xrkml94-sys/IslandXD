@@ -267,6 +267,8 @@ private fun IslandContent() {
     val hidden = !Prefs.alwaysPill && mode == Mode.Idle && list.isEmpty()
     val lines = Prefs.maxLines.toInt().coerceIn(1, 6)
     val faceBig = face != 0 && mode == Mode.Idle && lockIndicatorOn()
+    // two activities on the idle island -> drawn as two separate bubbles (the big pill background fades out)
+    val split = mode == Mode.Idle && Prefs.dual && Prefs.splitBubbles && list.size > 1
 
     val tw: Dp = if (hidden) 0.dp else when (mode) {
         Mode.Open -> Prefs.expW.dp
@@ -298,6 +300,7 @@ private fun IslandContent() {
     val r by animateDpAsState(if (mode == Mode.Idle) Prefs.corner.dp else 32.dp, spec, label = "r")
     val glow by animateFloatAsState(if (Prefs.glow && mode != Mode.Idle && Prefs.design != 0) 14f else 0f, label = "g")
     val vis by animateFloatAsState(if (hidden) 0f else 1f, label = "v")
+    val pillBg by animateFloatAsState(if (split) 0f else 1f, tween(260), label = "pillBg")
     val pressX by animateFloatAsState(if (pressed && Prefs.liquid) 1.05f else 1f, spring(0.45f, 500f), label = "px")
     val pressY by animateFloatAsState(if (pressed && Prefs.liquid) 0.93f else 1f, spring(0.45f, 500f), label = "py")
     val pulse = remember { Animatable(1f) }
@@ -332,12 +335,13 @@ private fun IslandContent() {
                 .shadow(glow.dp, shape, ambientColor = accent, spotColor = accent)
                 .size(w, h).clip(shape)
                 .then(when (design) {
-                    2 -> Modifier.background(Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118))))
-                    else -> Modifier.background(Color(Prefs.color).copy(alpha = Prefs.bgAlpha))
+                    2 -> Modifier.background(Brush.verticalGradient(listOf(Color(0xE61F1F2B).copy(alpha = 0.90f * pillBg), Color(0xCC111118).copy(alpha = 0.80f * pillBg))))
+                    else -> Modifier.background(Color(Prefs.color).copy(alpha = Prefs.bgAlpha * pillBg))
                 })
                 .then(when {
-                    design == 2 -> Modifier.border(1.dp, Color.White.copy(alpha = .28f), shape)
-                    Prefs.outline -> Modifier.border(1.dp, accent.copy(alpha = .6f), shape)
+                    pillBg < 0.02f -> Modifier
+                    design == 2 -> Modifier.border(1.dp, Color.White.copy(alpha = .28f * pillBg), shape)
+                    Prefs.outline -> Modifier.border(1.dp, accent.copy(alpha = .6f * pillBg), shape)
                     else -> Modifier
                 })
                 .pointerInput(Unit) {
@@ -393,6 +397,19 @@ private fun IslandContent() {
         }
         return
     }
+    // two activities: two separate bubbles with the camera gap between them
+    if (Prefs.dual && Prefs.splitBubbles && slots.size > 1) {
+        val shelf = Prefs.islandStyle == 1
+        val rr = Prefs.corner.dp
+        val bubbleShape: androidx.compose.ui.graphics.Shape = if (shelf) RoundedCornerShape(0.dp, 0.dp, rr, rr) else RoundedCornerShape(50)
+        val gap = (Prefs.width * 0.25f).coerceIn(20f, 60f).dp
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            SplitBubble(slots[0], bubbleShape, Modifier.weight(1f).fillMaxHeight())
+            Spacer(Modifier.width(gap))
+            SplitBubble(slots[1], bubbleShape, Modifier.weight(1f).fillMaxHeight())
+        }
+        return
+    }
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
         val a = slots.firstOrNull()
@@ -409,6 +426,26 @@ private fun IslandContent() {
             a != null && a.act == Act.Media && Prefs.albumEq -> EqBars(IslandBus.media?.playing == true)
             a != null && a.text.isNotEmpty() -> SlotText(a)
         }
+    }
+}
+
+/** One of the two separate idle bubbles: its own background, icon and (if any) value. */
+@Composable private fun SplitBubble(s: Slot, shape: androidx.compose.ui.graphics.Shape, mod: Modifier) {
+    val bg = when (Prefs.design) {
+        2 -> Modifier.background(Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118))), shape)
+        else -> Modifier.background(Color(Prefs.color).copy(alpha = Prefs.bgAlpha), shape)
+    }
+    val border = when {
+        Prefs.design == 2 -> Modifier.border(1.dp, Color.White.copy(alpha = .28f), shape)
+        Prefs.outline -> Modifier.border(1.dp, Color(Prefs.accent).copy(alpha = .6f), shape)
+        else -> Modifier
+    }
+    Row(
+        mod.then(bg).then(border).clip(shape).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center
+    ) {
+        SlotIcon(s)
+        if (s.lock == 0 && (s.act == Act.Media || s.text.isNotEmpty())) { Spacer(Modifier.width(6.dp)); SlotTail(s) }
     }
 }
 
