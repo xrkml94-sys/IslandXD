@@ -257,6 +257,7 @@ fun VisualsPage(back: () -> Unit, openMedia: () -> Unit) {
 
     SwitchRow(Icons.Default.TouchApp, "Liquid Touch Effect", Prefs.liquid) { Prefs.liquid = it }
     SwitchRow(Icons.Default.Dashboard, "Dual Activity on Minimised Island", Prefs.dual) { Prefs.dual = it }
+    if (Prefs.dual) SwitchRow(Icons.Default.BubbleChart, "Split into two separate bubbles", Prefs.splitBubbles) { Prefs.splitBubbles = it }
     SwitchRow(Icons.Default.Fullscreen, "Always Show Pill", Prefs.alwaysPill) { Prefs.alwaysPill = it }
     NavRow(Icons.Default.MusicNote, "Media Player Customisation", "Preview, controls alignment, layer order & animations", openMedia)
     CurvesCard()
