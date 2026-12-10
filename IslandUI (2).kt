@@ -46,6 +46,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -300,7 +304,9 @@ private fun IslandContent() {
     val r by animateDpAsState(if (mode == Mode.Idle) Prefs.corner.dp else 32.dp, spec, label = "r")
     val glow by animateFloatAsState(if (Prefs.glow && mode != Mode.Idle && Prefs.design != 0) 14f else 0f, label = "g")
     val vis by animateFloatAsState(if (hidden) 0f else 1f, label = "v")
-    val pillBg by animateFloatAsState(if (split) 0f else 1f, tween(260), label = "pillBg")
+    // the big pill is replaced at once by the cell drawing (SplitCells), which starts as the very same pill and divides
+    val pillBg by animateFloatAsState(if (split) 0f else 1f, if (split) snap<Float>() else tween<Float>(160), label = "pillBg")
+    val splitP = animateFloatAsState(if (split) 1f else 0f, spring(dampingRatio = 0.5f, stiffness = 170f), label = "splitP")
     val pressX by animateFloatAsState(if (pressed && Prefs.liquid) 1.05f else 1f, spring(0.45f, 500f), label = "px")
     val pressY by animateFloatAsState(if (pressed && Prefs.liquid) 0.93f else 1f, spring(0.45f, 500f), label = "py")
     val pulse = remember { Animatable(1f) }
@@ -372,7 +378,7 @@ private fun IslandContent() {
                     (fadeOut(tween(110)) + scaleOut(tween(180), targetScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 0f)))
             }, label = "c") { m ->
                 when (m) {
-                    Mode.Idle -> Idle(list)
+                    Mode.Idle -> Idle(list, splitP)
                     Mode.Peek -> Peek(last[0])
                     Mode.Open -> Expanded(list, tick)
                 }
@@ -383,7 +389,7 @@ private fun IslandContent() {
 
 // ---------------------------------------------------------------- idle pill
 
-@Composable private fun Idle(slots: List<Slot>) {
+@Composable private fun Idle(slots: List<Slot>, splitP: State<Float>) {
     // only the padlock: show it centred
     if (slots.size == 1 && slots[0].lock != 0) {
         val l = slots[0].lock
@@ -397,17 +403,9 @@ private fun IslandContent() {
         }
         return
     }
-    // two activities: two separate bubbles with the camera gap between them
+    // two activities: the pill divides like a cell into two separate bubbles
     if (Prefs.dual && Prefs.splitBubbles && slots.size > 1) {
-        val shelf = Prefs.islandStyle == 1
-        val rr = Prefs.corner.dp
-        val bubbleShape: androidx.compose.ui.graphics.Shape = if (shelf) RoundedCornerShape(0.dp, 0.dp, rr, rr) else RoundedCornerShape(50)
-        val gap = (Prefs.width * 0.25f).coerceIn(20f, 60f).dp
-        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-            SplitBubble(slots[0], bubbleShape, Modifier.weight(1f).fillMaxHeight())
-            Spacer(Modifier.width(gap))
-            SplitBubble(slots[1], bubbleShape, Modifier.weight(1f).fillMaxHeight())
-        }
+        SplitCells(slots[0], slots[1], splitP)
         return
     }
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
@@ -429,21 +427,58 @@ private fun IslandContent() {
     }
 }
 
-/** One of the two separate idle bubbles: its own background, icon and (if any) value. */
-@Composable private fun SplitBubble(s: Slot, shape: androidx.compose.ui.graphics.Shape, mod: Modifier) {
-    val bg = when (Prefs.design) {
-        2 -> Modifier.background(Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118))), shape)
-        else -> Modifier.background(Color(Prefs.color).copy(alpha = Prefs.bgAlpha), shape)
-    }
-    val border = when {
-        Prefs.design == 2 -> Modifier.border(1.dp, Color.White.copy(alpha = .28f), shape)
-        Prefs.outline -> Modifier.border(1.dp, Color(Prefs.accent).copy(alpha = .6f), shape)
-        else -> Modifier
-    }
+/**
+ * Cell division: starts as the normal pill (p = 0), pinches in the middle (the neck thins out and snaps),
+ * and the two halves spring apart with a little overshoot (p = 1). Body, neck and outline are ONE path,
+ * so translucent colours never double up where the shapes overlap.
+ */
+@Composable private fun SplitCells(a: Slot, b: Slot, p: State<Float>) {
+    val shelf = Prefs.islandStyle == 1
+    val maxGap = (Prefs.width * 0.25f).coerceIn(20f, 60f)
+    val pv = p.value.coerceAtLeast(0f)
+    val fade = (pv / 0.35f).coerceIn(0f, 1f)
     Row(
-        mod.then(bg).then(border).clip(shape).padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center
+        Modifier.fillMaxSize().drawBehind {
+            val w = size.width; val h = size.height
+            val g = maxGap.dp.toPx() * pv
+            val bw = ((w - g) / 2f).coerceAtLeast(1f)
+            val rad = (if (shelf) Prefs.corner.dp.toPx().coerceAtMost(h / 2f) else h / 2f).coerceAtMost(bw / 2f)
+            val cr = CornerRadius(rad)
+            val top = if (shelf) CornerRadius.Zero else cr
+            fun cell(l: Float, r: Float) = RoundRect(l, 0f, r, h, top, top, cr, cr)
+            var u = Path.combine(
+                PathOperation.Union,
+                Path().apply { addRoundRect(cell(0f, bw)) },
+                Path().apply { addRoundRect(cell(w - bw, w)) }
+            )
+            // the neck between the two cells: full height at p = 0, thins out and disappears around p = 0.6
+            val t = (pv / 0.6f).coerceIn(0f, 1f)
+            val neck = 1f - t * t * (3f - 2f * t)
+            if (neck > 0.02f) {
+                val nh = h * neck
+                val ny = if (shelf) 0f else (h - nh) / 2f
+                u = Path.combine(
+                    PathOperation.Union, u,
+                    Path().apply { addRoundRect(RoundRect(bw * 0.5f, ny, w - bw * 0.5f, ny + nh, CornerRadius(nh / 2f))) }
+                )
+            }
+            if (Prefs.design == 2)
+                drawPath(u, Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118)), 0f, h))
+            else
+                drawPath(u, Color(Prefs.color).copy(alpha = Prefs.bgAlpha))
+            if (Prefs.design == 2) drawPath(u, Color.White.copy(alpha = .28f), style = Stroke(1.dp.toPx()))
+            else if (Prefs.outline) drawPath(u, Color(Prefs.accent).copy(alpha = .6f), style = Stroke(1.dp.toPx()))
+        },
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer { this.alpha = fade }, contentAlignment = Alignment.Center) { SplitCellContent(a) }
+        Spacer(Modifier.width((maxGap * pv).dp))
+        Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer { this.alpha = fade }, contentAlignment = Alignment.Center) { SplitCellContent(b) }
+    }
+}
+
+@Composable private fun SplitCellContent(s: Slot) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
         SlotIcon(s)
         if (s.lock == 0 && (s.act == Act.Media || s.text.isNotEmpty())) { Spacer(Modifier.width(6.dp)); SlotTail(s) }
     }
