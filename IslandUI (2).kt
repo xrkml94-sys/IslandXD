@@ -134,16 +134,23 @@ private fun islandTypography(): Typography {
 }
 
 /** Persistent activities that currently have something to show, in the user's priority order. */
-private fun slots(now: Long, locked: Boolean, flash: Boolean, face: Int): List<Slot> {
+private fun slots(now: Long, locked: Boolean, flash: Boolean, face: Int, secure: Boolean): List<Slot> {
     val out = ArrayList<Slot>()
-    // lock screen: padlock while locked, open green padlock for ~2 s after unlocking
+    // lock screen: ONLY Face ID + padlock. Without a passcode there is nothing to lock, so just Face ID.
     if (lockIndicatorOn()) {
-        if (face == 1) out.add(Slot(Act.Notifs, Icons.Default.Face, "", Color.White, lock = 3))
-        else if (face == 2) out.add(Slot(Act.Notifs, Icons.Default.Face, "", Color(0xFF30D158), lock = 4))
-        else if (locked) out.add(Slot(Act.Notifs, Icons.Default.Lock, "", Color.White, lock = 1))
-        else if (flash) out.add(Slot(Act.Notifs, Icons.Default.LockOpen, "", Color(0xFF30D158), lock = 2))
+        val faceScan = Slot(Act.Notifs, Icons.Default.Face, "", Color.White, lock = 3)
+        val faceOk = Slot(Act.Notifs, Icons.Default.Face, "", Color(0xFF30D158), lock = 4)
+        val padlock = Slot(Act.Notifs, Icons.Default.Lock, "", Color.White, lock = 1)
+        val padlockOpen = Slot(Act.Notifs, Icons.Default.LockOpen, "", Color(0xFF30D158), lock = 2)
+        when {
+            face == 1 -> { out.add(faceScan); if (secure) out.add(padlock) }          // scanning: Face ID + closed padlock
+            face == 2 -> { out.add(faceOk); if (secure) out.add(padlockOpen) }        // success: Face ID + padlock opens
+            locked -> out.add(if (secure) padlock else faceScan)                      // locked: padlock (no passcode: Face ID only)
+            flash -> out.add(padlockOpen)                                             // just unlocked without Face ID
+        }
     }
-    // "Hide on Lock Screen": only the padlock stays there
+    // on the lock screen nothing else is shown (with the Lock Screen Indicator switched off the old behaviour stays)
+    if (lockIndicatorOn() && (locked || face != 0)) return out
     if (locked && Prefs.hideLock) return out
     for (a in Prefs.ordered()) {
         if (!Prefs.isOn(a)) continue
@@ -268,7 +275,9 @@ private fun IslandContent() {
         }
     }
 
-    val raw = slots(tick, lockedNow, unlockFlash, face)
+    // a padlock only makes sense when a passcode / pattern / PIN is set
+    val secure = remember(lockedNow) { (ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isDeviceSecure ?: true }
+    val raw = slots(tick, lockedNow, unlockFlash, face, secure)
     val list = if (raw.size > 1) { val k = swap % raw.size; raw.drop(k) + raw.take(k) } else raw
     val le = last[0]
     val mode = when { peek -> Mode.Peek; open -> Mode.Open; else -> Mode.Idle }
@@ -276,7 +285,8 @@ private fun IslandContent() {
     val lines = Prefs.maxLines.toInt().coerceIn(1, 6)
     val faceBig = face != 0 && mode == Mode.Idle && lockIndicatorOn()
     // two activities on the idle island -> drawn as two separate bubbles (the big pill background fades out)
-    val split = mode == Mode.Idle && Prefs.dual && Prefs.splitBubbles && list.size > 1
+    val lockPair = list.size > 1 && list.all { it.lock != 0 }          // Face ID + padlock are always two bubbles
+    val split = mode == Mode.Idle && ((Prefs.dual && Prefs.splitBubbles) || lockPair) && list.size > 1
 
     val tw: Dp = if (hidden) 0.dp else when (mode) {
         Mode.Open -> Prefs.expW.dp
@@ -334,6 +344,10 @@ private fun IslandContent() {
     val shape = if (shelf) RoundedCornerShape(0.dp, 0.dp, r, r) else RoundedCornerShape(r)
     val design = Prefs.design
     val modeNow by rememberUpdatedState(mode)
+    // lock screen (and Face ID scanning): the island can only be looked at, not used
+    val onLockScreen = lockedNow || face != 0
+    val lockedUi by rememberUpdatedState(onLockScreen)
+    LaunchedEffect(onLockScreen) { if (onLockScreen) { open = false } }
 
     Box(Modifier.padding(top = if (shelf) 0.dp else Prefs.topOffset.dp).size(outerW + 40.dp, outerH + 24.dp), contentAlignment = Alignment.TopCenter) {
         Box(
@@ -356,16 +370,19 @@ private fun IslandContent() {
                 })
                 .pointerInput(Unit) {
                     detectTapGestures(
-                        onPress = { pressed = true; tryAwaitRelease(); pressed = false },
+                        onPress = { if (!lockedUi) { pressed = true; tryAwaitRelease(); pressed = false } },
                         onTap = {
-                            val e = last[0]
-                            if (peek && e != null) { launchIntent(ctx, e); peek = false; IslandBus.event = null }
-                            else open = !open
-                            buzz(ctx)
+                            if (!lockedUi) {
+                                val e = last[0]
+                                if (peek && e != null) { launchIntent(ctx, e); peek = false; IslandBus.event = null }
+                                else open = !open
+                                buzz(ctx)
+                            }
                         })
                 }
                 .pointerInput(Unit) {
                     detectVerticalDragGestures { _, d ->
+                        if (lockedUi) return@detectVerticalDragGestures
                         if (d < -8) { open = false; peek = false; IslandBus.event = null } else if (d > 8) open = true
                     }
                 }
@@ -373,7 +390,7 @@ private fun IslandContent() {
                     var acc = 0f
                     detectHorizontalDragGestures(
                         onDragStart = { acc = 0f },
-                        onDragEnd = { if (Prefs.swipeSwap && abs(acc) > 40f && modeNow == Mode.Idle) { swap++; buzz(ctx) } }
+                        onDragEnd = { if (!lockedUi && Prefs.swipeSwap && abs(acc) > 40f && modeNow == Mode.Idle) { swap++; buzz(ctx) } }
                     ) { _, d -> acc += d }
                 }
         ) {
@@ -408,7 +425,7 @@ private fun IslandContent() {
         return
     }
     // two activities: the pill divides like a cell into two separate bubbles
-    if (Prefs.dual && Prefs.splitBubbles && slots.size > 1) {
+    if (((Prefs.dual && Prefs.splitBubbles) || slots.all { it.lock != 0 }) && slots.size > 1) {
         SplitCells(slots[0], slots[1], splitP, swapKey)
         return
     }
