@@ -401,6 +401,7 @@ fun BehaviourPage(back: () -> Unit) {
     SwitchRow(Icons.Default.Vibration, "Haptic Feedback", Prefs.haptics) { Prefs.haptics = it }
     SectionTitle("Notifications")
     SwitchRow(Icons.Default.Timer, "Auto-Dismiss Notifications", Prefs.autoDismiss) { Prefs.autoDismiss = it }
+    SwitchRow(Icons.Default.History, "Notification history (tap the island)", Prefs.notifHistory) { Prefs.notifHistory = it }
     SliderRow("Notification Max Lines", Prefs.maxLines, 1f..6f, "${Prefs.maxLines.toInt()} lines", steps = 4) { Prefs.maxLines = it }
     SliderRow("Alert duration", Prefs.peekSec, 1f..10f, "${Prefs.peekSec.toInt()} s") { Prefs.peekSec = it }
     SliderRow("Expanded auto-close", Prefs.expandSec, 3f..30f, "${Prefs.expandSec.toInt()} s") { Prefs.expandSec = it }
