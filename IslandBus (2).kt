@@ -9,7 +9,7 @@ sealed class IslandEvent {
     data class Notif(val app: String, val title: String, val text: String, val pkg: String,
                      val intent: PendingIntent?, val avatar: Bitmap? = null, val picture: Bitmap? = null,
                      val appIcon: Bitmap? = null, val actions: List<Pair<String, PendingIntent>> = emptyList(),
-                     val id: Long = System.nanoTime()) : IslandEvent()
+                     val id: Long = System.nanoTime(), val time: Long = System.currentTimeMillis()) : IslandEvent()
     data class Call(val who: String, val intent: PendingIntent?,
                     val actions: List<Pair<String, PendingIntent>> = emptyList(),
                     val answer: (() -> Unit)? = null, val decline: (() -> Unit)? = null,
@@ -52,6 +52,17 @@ object IslandBus {
     var weather by mutableStateOf<Weather?>(null)
     var fps by mutableIntStateOf(0)
 
+    /** Notification history (newest first). Tap the island to browse it; kept in memory until cleared or the app restarts. */
+    val history = mutableStateListOf<IslandEvent.Notif>()
+    private const val HISTORY_MAX = 25
+
+    fun addHistory(n: IslandEvent.Notif) {
+        if (n.pkg.isBlank()) return                       // internal alerts (e.g. "Timer finished") are not notifications
+        history.removeAll { it.pkg == n.pkg && it.title == n.title && it.text == n.text }   // re-posted duplicate
+        history.add(0, n.copy(picture = null))           // photos are big: the history keeps text + avatar only
+        while (history.size > HISTORY_MAX) history.removeAt(history.lastIndex)
+    }
+
     fun post(e0: IslandEvent, force: Boolean = false) {
         var e = e0
         if (e is IslandEvent.Call) {
@@ -72,6 +83,7 @@ object IslandBus {
             is IslandEvent.Airplane -> Act.Airplane
             is IslandEvent.Clip -> Act.Clipboard
         }
+        if (e is IslandEvent.Notif && Prefs.notifHistory && (force || Prefs.isOn(act))) addHistory(e)
         if (force || Prefs.isOn(act)) event = e
     }
 }
