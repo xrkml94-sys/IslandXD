@@ -36,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -378,7 +379,7 @@ private fun IslandContent() {
                     (fadeOut(tween(110)) + scaleOut(tween(180), targetScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 0f)))
             }, label = "c") { m ->
                 when (m) {
-                    Mode.Idle -> Idle(list, splitP)
+                    Mode.Idle -> Idle(list, splitP, swap)
                     Mode.Peek -> Peek(last[0])
                     Mode.Open -> Expanded(list, tick)
                 }
@@ -389,7 +390,7 @@ private fun IslandContent() {
 
 // ---------------------------------------------------------------- idle pill
 
-@Composable private fun Idle(slots: List<Slot>, splitP: State<Float>) {
+@Composable private fun Idle(slots: List<Slot>, splitP: State<Float>, swapKey: Int) {
     // only the padlock: show it centred
     if (slots.size == 1 && slots[0].lock != 0) {
         val l = slots[0].lock
@@ -405,7 +406,7 @@ private fun IslandContent() {
     }
     // two activities: the pill divides like a cell into two separate bubbles
     if (Prefs.dual && Prefs.splitBubbles && slots.size > 1) {
-        SplitCells(slots[0], slots[1], splitP)
+        SplitCells(slots[0], slots[1], splitP, swapKey)
         return
     }
     Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
@@ -432,48 +433,73 @@ private fun IslandContent() {
  * and the two halves spring apart with a little overshoot (p = 1). Body, neck and outline are ONE path,
  * so translucent colours never double up where the shapes overlap.
  */
-@Composable private fun SplitCells(a: Slot, b: Slot, p: State<Float>) {
+@Composable private fun SplitCells(a: Slot, b: Slot, p: State<Float>, swapKey: Int) {
     val shelf = Prefs.islandStyle == 1
     val maxGap = (Prefs.width * 0.25f).coerceIn(20f, 60f)
-    val pv = p.value.coerceAtLeast(0f)
-    val fade = (pv / 0.35f).coerceIn(0f, 1f)
+
+    // Switching activities = two water drops colliding: the cells rush together (neck forms), merge into one drop,
+    // the contents change places while merged, then the drop splits again with a wobble.
+    val hit = remember { Animatable(0f) }     // 0 = apart, 1 = merged
+    val kick = remember { Animatable(0f) }    // squash right after the impact
+    var hold by remember { mutableStateOf(false) }
+    var shownA by remember { mutableStateOf(a) }
+    var shownB by remember { mutableStateOf(b) }
+    val curA by rememberUpdatedState(a)
+    val curB by rememberUpdatedState(b)
+    val startKey = remember { swapKey }
+    LaunchedEffect(swapKey) {
+        if (swapKey == startKey) return@LaunchedEffect
+        hold = true
+        hit.animateTo(1f, tween(190, easing = FastOutLinearInEasing))   // attracted: speeds up into the collision
+        shownA = curA; shownB = curB                                    // swap while they are one drop
+        hold = false
+        kick.snapTo(1f)
+        launch { kick.animateTo(0f, spring(dampingRatio = 0.35f, stiffness = 260f)) }
+        hit.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = 190f))
+    }
+    LaunchedEffect(a, b) { if (!hold) { shownA = a; shownB = b } }
+
+    val e = p.value.coerceAtLeast(0f) * (1f - hit.value.coerceIn(0f, 1f))    // how far apart the cells are
+    val fade = (e / 0.35f).coerceIn(0f, 1f)
     Row(
-        Modifier.fillMaxSize().drawBehind {
-            val w = size.width; val h = size.height
-            val g = maxGap.dp.toPx() * pv
-            val bw = ((w - g) / 2f).coerceAtLeast(1f)
-            val rad = (if (shelf) Prefs.corner.dp.toPx().coerceAtMost(h / 2f) else h / 2f).coerceAtMost(bw / 2f)
-            val cr = CornerRadius(rad)
-            val top = if (shelf) CornerRadius.Zero else cr
-            fun cell(l: Float, r: Float) = RoundRect(l, 0f, r, h, top, top, cr, cr)
-            var u = Path.combine(
-                PathOperation.Union,
-                Path().apply { addRoundRect(cell(0f, bw)) },
-                Path().apply { addRoundRect(cell(w - bw, w)) }
-            )
-            // the neck between the two cells: full height at p = 0, thins out and disappears around p = 0.6
-            val t = (pv / 0.6f).coerceIn(0f, 1f)
-            val neck = 1f - t * t * (3f - 2f * t)
-            if (neck > 0.02f) {
-                val nh = h * neck
-                val ny = if (shelf) 0f else (h - nh) / 2f
-                u = Path.combine(
-                    PathOperation.Union, u,
-                    Path().apply { addRoundRect(RoundRect(bw * 0.5f, ny, w - bw * 0.5f, ny + nh, CornerRadius(nh / 2f))) }
+        Modifier.fillMaxSize()
+            .graphicsLayer { scaleY = 1f - 0.12f * kick.value }
+            .drawBehind {
+                val w = size.width; val h = size.height
+                val g = maxGap.dp.toPx() * e
+                val bw = ((w - g) / 2f).coerceAtLeast(1f)
+                val rad = (if (shelf) Prefs.corner.dp.toPx().coerceAtMost(h / 2f) else h / 2f).coerceAtMost(bw / 2f)
+                val cr = CornerRadius(rad)
+                val top = if (shelf) CornerRadius.Zero else cr
+                fun cell(l: Float, r: Float) = RoundRect(l, 0f, r, h, top, top, cr, cr)
+                var u = Path.combine(
+                    PathOperation.Union,
+                    Path().apply { addRoundRect(cell(0f, bw)) },
+                    Path().apply { addRoundRect(cell(w - bw, w)) }
                 )
-            }
-            if (Prefs.design == 2)
-                drawPath(u, Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118)), 0f, h))
-            else
-                drawPath(u, Color(Prefs.color).copy(alpha = Prefs.bgAlpha))
-            if (Prefs.design == 2) drawPath(u, Color.White.copy(alpha = .28f), style = Stroke(1.dp.toPx()))
-            else if (Prefs.outline) drawPath(u, Color(Prefs.accent).copy(alpha = .6f), style = Stroke(1.dp.toPx()))
-        },
+                // the neck between the cells: full height when together, thins out and disappears around e = 0.6
+                val t = (e / 0.6f).coerceIn(0f, 1f)
+                val neck = 1f - t * t * (3f - 2f * t)
+                if (neck > 0.02f) {
+                    val nh = h * neck
+                    val ny = if (shelf) 0f else (h - nh) / 2f
+                    u = Path.combine(
+                        PathOperation.Union, u,
+                        Path().apply { addRoundRect(RoundRect(bw * 0.5f, ny, w - bw * 0.5f, ny + nh, CornerRadius(nh / 2f))) }
+                    )
+                }
+                if (Prefs.design == 2)
+                    drawPath(u, Brush.verticalGradient(listOf(Color(0xE61F1F2B), Color(0xCC111118)), 0f, h))
+                else
+                    drawPath(u, Color(Prefs.color).copy(alpha = Prefs.bgAlpha))
+                if (Prefs.design == 2) drawPath(u, Color.White.copy(alpha = .28f), style = Stroke(1.dp.toPx()))
+                else if (Prefs.outline) drawPath(u, Color(Prefs.accent).copy(alpha = .6f), style = Stroke(1.dp.toPx()))
+            },
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer { this.alpha = fade }, contentAlignment = Alignment.Center) { SplitCellContent(a) }
-        Spacer(Modifier.width((maxGap * pv).dp))
-        Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer { this.alpha = fade }, contentAlignment = Alignment.Center) { SplitCellContent(b) }
+        Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer { this.alpha = fade }, contentAlignment = Alignment.Center) { SplitCellContent(shownA) }
+        Spacer(Modifier.width((maxGap * e).dp))
+        Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer { this.alpha = fade }, contentAlignment = Alignment.Center) { SplitCellContent(shownB) }
     }
 }
 
