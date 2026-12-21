@@ -29,6 +29,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -381,7 +384,7 @@ private fun IslandContent() {
                 when (m) {
                     Mode.Idle -> Idle(list, splitP, swap)
                     Mode.Peek -> Peek(last[0])
-                    Mode.Open -> Expanded(list, tick)
+                    Mode.Open -> Expanded(list, tick) { open = false }
                 }
             }
         }
@@ -710,9 +713,11 @@ fun EqBars(active: Boolean) {
 
 // ---------------------------------------------------------------- expanded (pager of cards)
 
-@Composable private fun Expanded(slots: List<Slot>, now: Long) {
+@Composable private fun Expanded(slots: List<Slot>, now: Long, onClose: () -> Unit) {
     val timerStart = Prefs.isOn(Act.Timers) && IslandBus.timer == null
-    val n = slots.size + if (timerStart) 1 else 0
+    val hist = Prefs.notifHistory && IslandBus.history.isNotEmpty()     // notification stack is the first page
+    val h = if (hist) 1 else 0
+    val n = slots.size + h + if (timerStart) 1 else 0
     if (n == 0) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Nothing active", color = Color.White.copy(alpha = .6f)) }
         return
@@ -720,7 +725,8 @@ fun EqBars(active: Boolean) {
     val pager = rememberPagerState { n }
     Box(Modifier.fillMaxSize()) {
         HorizontalPager(pager, Modifier.fillMaxSize()) { i ->
-            if (i < slots.size) SlotCard(slots[i], now) else TimerStart()
+            if (hist && i == 0) NotifStack(onClose)
+            else if (i - h < slots.size) SlotCard(slots[i - h], now) else TimerStart()
         }
         if (n > 1) Row(Modifier.align(Alignment.BottomCenter).padding(bottom = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             repeat(n) { i ->
@@ -728,6 +734,100 @@ fun EqBars(active: Boolean) {
                 val dw by animateDpAsState(if (sel) 14.dp else 5.dp, spring(0.6f, 500f), label = "dw$i")
                 val dc by animateColorAsState(if (sel) Color(Prefs.accent) else Color.White.copy(alpha = .25f), tween(200), label = "dc$i")
                 Box(Modifier.size(dw, 5.dp).clip(CircleShape).background(dc))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- notification history (stack)
+
+private fun ago(t: Long): String {
+    val m = ((System.currentTimeMillis() - t) / 60_000L).coerceAtLeast(0)
+    return when { m < 1 -> "now"; m < 60 -> "${m}m"; m < 1440 -> "${m / 60}h"; else -> "${m / 1440}d" }
+}
+
+/** First page of the expanded island: recent notifications as a stack; tap the stack to open the full list. */
+@Composable private fun NotifStack(onClose: () -> Unit) {
+    val items = IslandBus.history
+    var expanded by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 16.dp)) {
+        Row(Modifier.fillMaxWidth().height(22.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Notifications, null, Modifier.size(14.dp), tint = Color(Prefs.accent))
+            Spacer(Modifier.width(6.dp))
+            Text("Notifications", color = Color.White, style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.width(6.dp))
+            Box(Modifier.clip(CircleShape).background(Color(Prefs.accent)).padding(horizontal = 6.dp)) {
+                Text("${items.size}", color = Color.Black, style = MaterialTheme.typography.labelSmall)
+            }
+            Spacer(Modifier.weight(1f))
+            if (expanded) Text("Stack", color = Color.White.copy(alpha = .7f), style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.clip(CircleShape).clickable { expanded = false }.padding(horizontal = 8.dp, vertical = 2.dp))
+            Text("Clear", color = Color(Prefs.accent), style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.clip(CircleShape).clickable { IslandBus.history.clear() }.padding(horizontal = 8.dp, vertical = 2.dp))
+        }
+        AnimatedContent(expanded, Modifier.weight(1f).fillMaxWidth(), transitionSpec = {
+            (fadeIn(tween(200, 60)) + scaleIn(spring(0.8f, 400f), initialScale = 0.94f, transformOrigin = TransformOrigin(0.5f, 0f))) togetherWith
+                (fadeOut(tween(120)) + scaleOut(tween(150), targetScale = 0.96f, transformOrigin = TransformOrigin(0.5f, 0f)))
+        }, label = "ns") { ex ->
+            if (ex) NotifList(items, onClose) else NotifStackCards(items) { expanded = true }
+        }
+    }
+}
+
+/** The collapsed stack: newest card in front, up to two more peeking out behind it. */
+@Composable private fun NotifStackCards(items: List<IslandEvent.Notif>, onOpen: () -> Unit) {
+    val shown = items.take(3)
+    Box(Modifier.fillMaxSize().padding(top = 6.dp)
+        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onOpen() }) {
+        for (i in shown.indices.reversed()) {          // back cards first, so the newest ends up on top
+            val n = shown[i]
+            key(n.id) {
+                val dy by animateDpAsState((i * 8).dp, spring(0.72f, 320f), label = "dy")
+                val sc by animateFloatAsState(1f - 0.05f * i, spring(0.72f, 320f), label = "sc")
+                val al by animateFloatAsState(1f - 0.28f * i, tween(220), label = "al")
+                Box(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth().height(58.dp).offset(y = dy)
+                        .graphicsLayer { scaleX = sc; scaleY = sc; alpha = al; transformOrigin = TransformOrigin(0.5f, 0f) }
+                        .clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = if (i == 0) .13f else .09f))
+                ) { if (i == 0) NotifCardContent(n, Modifier.fillMaxSize().padding(horizontal = 10.dp)) }
+            }
+        }
+    }
+}
+
+@Composable private fun NotifCardContent(n: IslandEvent.Notif, mod: Modifier, trailing: @Composable () -> Unit = {}) {
+    Row(mod, verticalAlignment = Alignment.CenterVertically) {
+        Avatar(n.avatar, n.appIcon)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(n.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+            val body = n.text.ifBlank { n.app }
+            if (body.isNotBlank())
+                Text(body, color = Color.White.copy(alpha = .7f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(ago(n.time), color = Color.White.copy(alpha = .5f), style = MaterialTheme.typography.labelSmall)
+        trailing()
+    }
+}
+
+/** Full list: scroll through the history, tap a card to open the notification, X to remove it. */
+@Composable private fun NotifList(items: List<IslandEvent.Notif>, onClose: () -> Unit) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(items, key = { it.id }) { n ->
+            NotifCardContent(
+                n,
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = .12f))
+                    .clickable {
+                        runCatching { n.intent?.send() }
+                        IslandBus.history.remove(n)
+                        onClose()
+                    }
+                    .padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)
+            ) {
+                Box(Modifier.size(28.dp).clip(CircleShape).clickable { IslandBus.history.remove(n) }, contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Close, null, Modifier.size(14.dp), tint = Color.White.copy(alpha = .6f))
+                }
             }
         }
     }
