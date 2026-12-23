@@ -50,6 +50,13 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.RoundRect
@@ -313,10 +320,15 @@ private fun IslandContent() {
         mode == Mode.Idle && list.size > 1 -> curve<Dp>(Prefs.spBounce, Prefs.spSnap)
         else -> curve<Dp>(Prefs.exBounce, Prefs.exSnap)
     }
-    val w by animateDpAsState(tw, spec, label = "w")
-    val h by animateDpAsState(th, spec, label = "h")
-    val r by animateDpAsState(if (mode == Mode.Idle) Prefs.corner.dp else 32.dp, spec, label = "r")
-    val glow by animateFloatAsState(if (Prefs.glow && mode != Mode.Idle && Prefs.design != 0) 14f else 0f, label = "g")
+    // Smoothness: the animated size / corner / glow are kept as State objects and only read in the layout and draw
+    // phases, so the island is NOT recomposed on every animation frame (that was what made it stutter).
+    // The pill starts moving only after the window has been enlarged (aw/ah), see the LaunchedEffect below.
+    var aw by remember { mutableStateOf(tw) }
+    var ah by remember { mutableStateOf(th) }
+    val wS = animateDpAsState(aw, spec, label = "w")
+    val hS = animateDpAsState(ah, spec, label = "h")
+    val rS = animateDpAsState(if (mode == Mode.Idle) Prefs.corner.dp else 32.dp, spec, label = "r")
+    val glowS = animateFloatAsState(if (Prefs.glow && mode != Mode.Idle && Prefs.design != 0) 14f else 0f, label = "g")
     val vis by animateFloatAsState(if (hidden) 0f else 1f, label = "v")
     // the big pill is replaced at once by the cell drawing (SplitCells), which starts as the very same pill and divides
     val pillBg by animateFloatAsState(if (split) 0f else 1f, if (split) snap<Float>() else tween<Float>(160), label = "pillBg")
@@ -333,15 +345,19 @@ private fun IslandContent() {
     var outerW by remember { mutableStateOf(tw) }
     var outerH by remember { mutableStateOf(th) }
     LaunchedEffect(tw, th) {
-        val gw = maxOf(outerW, tw)
-        val gh = maxOf(outerH, th)
-        outerW = gw; outerH = gh
-        if (gw != tw || gh != th) { delay(750); outerW = tw; outerH = th }
+        val grows = tw > outerW || th > outerH
+        outerW = maxOf(outerW, tw); outerH = maxOf(outerH, th)     // 1. enlarge the window first
+        if (grows) delay(45)                                      // 2. give Android a few frames to resize it (no black flash)
+        aw = tw; ah = th                                          // 3. now animate the pill
+        // 4. shrink the window only after the animation has really settled (a fixed delay cut off slow springs)
+        snapshotFlow { abs(wS.value.value - tw.value) < 0.6f && abs(hS.value.value - th.value) < 0.6f }.first { it }
+        delay(90)
+        outerW = tw; outerH = th
     }
 
     val accent = Color(Prefs.accent)
     val shelf = Prefs.islandStyle == 1
-    val shape = if (shelf) RoundedCornerShape(0.dp, 0.dp, r, r) else RoundedCornerShape(r)
+    val shape: Shape = remember(shelf, rS) { PillShape(rS, shelf) }     // only used for the border; clip/shadow are in graphicsLayer below
     val design = Prefs.design
     val modeNow by rememberUpdatedState(mode)
     // lock screen (and Face ID scanning): the island can only be looked at, not used
@@ -356,8 +372,19 @@ private fun IslandContent() {
                     scaleX = pulse.value * pressX; scaleY = pulse.value * pressY
                     alpha = vis; transformOrigin = TransformOrigin(0.5f, 0f)
                 }
-                .shadow(glow.dp, shape, ambientColor = accent, spotColor = accent)
-                .size(w, h).clip(shape)
+                .layout { m, c ->
+                    val ww = wS.value.roundToPx().coerceIn(0, c.maxWidth)
+                    val hh = hS.value.roundToPx().coerceIn(0, c.maxHeight)
+                    val pl = m.measure(Constraints.fixed(ww, hh))
+                    layout(ww, hh) { pl.place(0, 0) }
+                }
+                .graphicsLayer {
+                    val rr = rS.value
+                    this.shape = if (shelf) RoundedCornerShape(0.dp, 0.dp, rr, rr) else RoundedCornerShape(rr)
+                    clip = true
+                    shadowElevation = glowS.value.dp.toPx()
+                    ambientShadowColor = accent; spotShadowColor = accent
+                }
                 .then(when (design) {
                     2 -> Modifier.background(Brush.verticalGradient(listOf(Color(0xE61F1F2B).copy(alpha = 0.90f * pillBg), Color(0xCC111118).copy(alpha = 0.80f * pillBg))))
                     else -> Modifier.background(Color(Prefs.color).copy(alpha = Prefs.bgAlpha * pillBg))
@@ -753,6 +780,16 @@ fun EqBars(active: Boolean) {
                 Box(Modifier.size(dw, 5.dp).clip(CircleShape).background(dc))
             }
         }
+    }
+}
+
+/** Rounded pill whose corner radius is read from an animation State (so a changing radius only redraws). */
+private class PillShape(private val r: State<Dp>, private val shelf: Boolean) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val rad = with(density) { r.value.toPx() }.coerceIn(0f, minOf(size.width, size.height) / 2f)
+        val c = CornerRadius(rad)
+        val top = if (shelf) CornerRadius.Zero else c
+        return Outline.Rounded(RoundRect(0f, 0f, size.width, size.height, top, top, c, c))
     }
 }
 
